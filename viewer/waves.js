@@ -31,11 +31,11 @@ function subset(rows,n){
   // Stratified sampling avoids locking onto a periodic raster.
   return Array.from({length:n},(_,i)=>rows[Math.floor((i+(i*.61803399%1))*rows.length/n)])
 }
-export function estimate(rows,{maxHz=3,minLength=.5}={}){
+export function estimate(rows,{maxHz=3,minLength=.5,secondary=false,minSpan=3}={}){
   if(rows.length<60)return {error:'有効点が60点未満'}
-  rows.sort((a,b)=>a.t-b.t)
+  rows=rows.slice().sort((a,b)=>a.t-b.t)
   const start=rows[0].t,end=rows.at(-1).t,T=end-start
-  if(T<3)return {error:'観測時間が3秒未満'}
+  if(T<minSpan-1e-8)return {error:'観測時間不足'}
   const n=rows.length
   let x=0,y=0,xx=0,yy=0,xy=0
   const times=new Set()
@@ -85,7 +85,7 @@ export function estimate(rows,{maxHz=3,minLength=.5}={}){
       for(const key of ['f','kx','ky'])for(const sign of [-1,1]){
         const test={...w}
         test[key]+=sign*step*(key==='f'?df:dk)
-        if(test.f<df || test.f>maxHz || Math.hypot(test.kx,test.ky)>1/minLength)continue
+        if(test.f<1/T || test.f>maxHz || Math.hypot(test.kx,test.ky)>1/minLength)continue
         const r=full(test.f,test.kx,test.ky)
         if(r && r.score>w.score)w=r
       }
@@ -94,10 +94,20 @@ export function estimate(rows,{maxHz=3,minLength=.5}={}){
   }
   const w=candidates.sort((a,b)=>b.score-a.score)[0]
   if(!w)return {error:'推定不能'}
-  const length=1/Math.hypot(w.kx,w.ky),warnings=[]
+  const k=Math.hypot(w.kx,w.ky)
+  if(k<1e-9)return {...w,n,T,end,spectrum,temporal:true,amplitude:Math.hypot(w.c,w.s),
+    warnings:['空間位相差なし・伝播方向は推定できません']}
+  const length=1/k,warnings=[]
+  // The coarse search only retains one direction per frequency. Compare its
+  // counter-propagating component explicitly, including at the same frequency.
+  const reverse=full(w.f,-w.kx,-w.ky)
+  if(reverse && reverse.score>=.85*w.score)warnings.push('逆方向の波と識別困難')
+  const az=.5*Math.atan2(2*xy,xx-yy)
+  const cos=Math.cos(az),sin=Math.sin(az)
   const cells=new Map(),revisits=new Set()
   for(const p of rows){
-    const key=Math.floor((p.x-x)*4/width)+','+Math.floor((p.y-y)*4/narrow)
+    const dx=p.x-x,dy=p.y-y
+    const key=Math.floor((cos*dx+sin*dy)*4/width)+','+Math.floor((-sin*dx+cos*dy)*4/narrow)
     if(!cells.has(key))cells.set(key,p.t)
     else if(p.t-cells.get(key)>1/w.f)revisits.add(key)
   }
@@ -117,8 +127,17 @@ export function estimate(rows,{maxHz=3,minLength=.5}={}){
   if(dk*width>.65)warnings.push('空間探索が粗い')
   if(nf*df<maxHz-df)warnings.push('周波数上限 '+(nf*df).toFixed(2)+' Hz')
   if(candidates.some(v=>v.score>w.score*.85 && (Math.abs(v.f-w.f)>1/T || Math.hypot(v.kx-w.kx,v.ky-w.ky)>1/width)))warnings.push('競合ピーク')
-  return {...w,end,n,T,width,narrow,repeated,phaseGap,spectrum,warnings,amplitude:Math.hypot(w.c,w.s),
+  const result={...w,end,n,T,width,narrow,repeated,phaseGap,spectrum,warnings,amplitude:Math.hypot(w.c,w.s),
     length,speed:w.f*length,angle:(Math.atan2(w.ky,w.kx)*360/tau+360)%360}
+  if(secondary && w.score<.9999){
+    const residual=rows.map(p=>({...p,z:p.z-evaluate(w,p.x,p.y,p.t)}))
+    const next=estimate(residual,{maxHz,minLength,minSpan})
+    if(!next.error && !next.temporal && next.score>.25 &&
+       (Math.abs(next.f-w.f)>=1/T || Math.hypot(next.kx-w.kx,next.ky-w.ky)>=1/width)){
+      result.second=next
+    }
+  }
+  return result
 }
 if(typeof self!=='undefined' && typeof document==='undefined'){
   self.onmessage=({data})=>self.postMessage(estimate(data.rows,data.options))

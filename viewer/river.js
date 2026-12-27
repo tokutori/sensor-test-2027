@@ -2,7 +2,7 @@ import {setupVideo} from './video.js'
 const $=id=>document.getElementById(id)
 const val=id=>Number($(id).value)
 const fmt=x=>x.toFixed(2)
-export const options=()=>({maxHz:Math.max(.1,Math.min(30,val('hz'))),minLength:Math.max(.01,val('lambda'))})
+export const options=()=>({maxHz:Math.max(.1,Math.min(30,val('hz'))),minLength:Math.max(.01,val('lambda')),secondary:$('secondary').checked,minSpan:Math.min(3,Math.max(3,val('window'))*.95)})
 export function download(blob,name){
   const a=document.createElement('a')
   a.href=URL.createObjectURL(blob)
@@ -17,7 +17,8 @@ export function describe(w,unit){
   const propagation=Number.isFinite(w.speed) && !w.warnings.length
   return fmt(w.f)+' Hz　振幅 '+fmt(w.amplitude)+' '+unit+'　R² '+fmt(w.score)+
     '\n'+(propagation?fmt(w.length)+' m　'+fmt(w.speed)+' m/s　'+fmt(w.angle)+'°':'伝播推定保留')+
-    '\n残差 '+fmt(w.rms)+' '+unit+'　'+w.n+' 点　'+fmt(w.T)+' s'
+    '\n残差 '+fmt(w.rms)+' '+unit+'　'+w.n+' 点　'+fmt(w.T)+' s'+
+    (w.second?'\n第2波（残差探索） '+describe(w.second,unit):'')
 }
 export function setupRiver(refresh,diagnose){
   let tracks=[[],[]],last,worker,result,signature='',current=0
@@ -60,7 +61,7 @@ export function setupRiver(refresh,diagnose){
     slider.min=data[0].t
     slider.max=data.at(-1).t
     if($('follow').checked)slider.value=slider.max
-    current=val('cursor')
+    current=$('follow').checked?data.at(-1).t:val('cursor')
     history(data)
     $('stamp').textContent=current.toFixed(3)+' s'
     const key=[current,$('probe').selectedIndex,duration(),val('hz'),val('lambda')].join('/')
@@ -71,10 +72,10 @@ export function setupRiver(refresh,diagnose){
     const rows=windowPoints.filter(p=>p.valid).map(({x,y,z,t})=>({x,y,z,t}))
     const span=rows.length?rows.at(-1).t-rows[0].t:0
     const counts='有効 '+rows.length+' / '+windowPoints.length+' 点　'+fmt(span)+' 秒'
-    if(rows.length<60 || span<3){
+    if(rows.length<60 || span<options().minSpan-1e-8){
       result=null
       $('spectrum').getContext('2d').clearRect(0,0,300,90)
-      $('wave').textContent=counts+'（最低60点・3秒）'
+      $('wave').textContent=counts+'（最低60点・'+fmt(options().minSpan)+'秒）'
       $('quality').textContent=!$('follow').checked?'「最新」をオンにするか、時刻を進めてください':
         rows.length<windowPoints.length/2?'角度外の点が多数。測距軸と許容傾斜を確認してください':'時間窓を広げるか、観測を続けてください'
       return
@@ -125,7 +126,7 @@ export function setupRiver(refresh,diagnose){
     slider.value=Number(slider.min)+(slider.max-slider.min)*e.offsetX/e.target.clientWidth
     slider.oninput()
   }
-  for(const id of ['follow','probe','window','hz','lambda'])$(id).onchange=()=>{invalidate();video.reset();update()}
+  for(const id of ['follow','probe','window','hz','lambda','secondary'])$(id).onchange=()=>{invalidate();video.reset();update()}
   $('river').onclick=()=>{
     $('analysis').hidden=visible()
     $('river').classList.toggle('active',visible())
@@ -163,7 +164,7 @@ export function setupRiver(refresh,diagnose){
     reset(){tracks=[[],[]];last=undefined;invalidate();video.reset()},
     window(i){
       if(!visible())return null
-      const end=$('follow').checked?last:current
+      const end=$('follow').checked?(selected().at(-1)?.t??last):current
       const track=tracks[i],start=end-duration()
       let a=track.length
       while(a && track[a-1].t>end)a--

@@ -1,6 +1,7 @@
 import {Vector3 as V, Quaternion as Q} from './three.js'
 export const up = new V(0,0,1)
 export const rad = Math.PI/180
+export const sensitivity=id=>id===6?[2048,16.4]:[16384,131]
 
 export function decode(buffer) {
   const data = new DataView(buffer), rows = []
@@ -19,10 +20,31 @@ export class Pose {
   position = new V()
   velocity = new V()
   still = 0
-  update(t,a,w,inertial) {
+  history = []
+  // MB1240 records are timestamped at the rising edge, before pulse completion.
+  at(t) {
+    const last=this.history.at(-1)
+    if(!last || t>last.t || last.t-t>.6)return
+    const copy=a=>({attitude:a.q.clone(),position:a.p.clone(),speed:a.speed})
+    if(t===last.t)return copy(last)
+    for(let i=this.history.length-2;i>=0;i--){
+      const a=this.history[i],b=this.history[i+1]
+      if(a.t>t)continue
+      if(t===a.t)return copy(a)
+      if(b.t-a.t>.1)return
+      const f=(t-a.t)/(b.t-a.t)
+      return {attitude:a.q.clone().slerp(b.q,f),position:a.p.clone().lerp(b.p,f),speed:a.speed+(b.speed-a.speed)*f}
+    }
+  }
+  update(t,a,w,inertial,translate=inertial) {
     const dt=t-this.time, g=a.length()
-    if(!g || dt<=0) return
+    if(!Number.isFinite(t) || !g || !Number.isFinite(g) || dt<=0) return
     this.time=t
+    this.integrate(dt,a,w,inertial,g,translate)
+    this.history.push({t,q:this.q.clone(),p:this.position.clone(),speed:w?w.length()/rad:0})
+    while(this.history.length>2 && this.history[1].t<t-.6)this.history.shift()
+  }
+  integrate(dt,a,w,inertial,g,translate) {
     const vertical=a.clone().normalize()
     if(!inertial || !(dt<0.1)) {
       this.q.setFromUnitVectors(vertical,up)
@@ -37,7 +59,8 @@ export class Pose {
       const correction=new Q().setFromUnitVectors(world.clone().normalize(),up)
       this.q.premultiply(new Q().slerp(correction,1-Math.exp(-dt*2))).normalize()
     }
-    const linear=world.sub(up)
+    if(!translate)return
+    const linear=a.clone().applyQuaternion(this.q).sub(up)
     this.still=linear.length()<0.035 && speed<0.04 ? this.still+dt : 0
     if(this.still>0.15) this.velocity.setScalar(0)
     else {
@@ -48,12 +71,14 @@ export class Pose {
   }
 }
 
-export function project(pose,axis,distance,maxAngle) {
+export function project(pose,axis,distance,maxAngle,mount=new V()) {
   const dir=axis.clone().applyQuaternion(pose.q)
   const cosine=-dir.z
   const angle=Math.acos(Math.max(-1,Math.min(1,cosine)))/rad
-  return {point:pose.position.clone().addScaledVector(dir,distance),angle,
-    height:distance*cosine,valid:cosine>0 && angle<=maxAngle+1e-8}
+  const offset=mount.clone().applyQuaternion(pose.q)
+  const origin=pose.position.clone().add(offset)
+  return {origin,point:origin.clone().addScaledVector(dir,distance),angle,
+    height:distance*cosine-offset.z,valid:cosine>0 && angle<=maxAngle+1e-8}
 }
 
 export function perpendicular(point,plane) {
@@ -63,31 +88,38 @@ export function perpendicular(point,plane) {
 
 // At fixed height h, distance * (R^-1 up) · beam = -h.
 // A plane fit in IMU coordinates therefore gives the mounting direction.
-export function floorCalibration(groups,nominal,learn){
+export function floorCalibration(groups,nominal,learn,mounts=[],robust=false){
+  const solve=robust?robustPlane:fitPlane
   const axes=[],cloud=[],errors=[]
   for(const [i,rows] of groups.entries()){
     if(rows.length<12){errors[i]='12点以上必要';continue}
     let beam=nominal.clone()
+    const mount=mounts[i]??new V()
     if(learn){
-      const gravity=rows.map(p=>up.clone().applyQuaternion(p.attitude.clone().invert()).multiplyScalar(p.distance))
-      const fit=fitPlane(gravity)
+      const gravity=rows.map(p=>up.clone().applyQuaternion(p.attitude.clone().invert()))
+      // Solve b·(d*g) + mount·g = -h by updating the normal component.
+      let fit
+      for(let pass=0;pass<(mount.lengthSq()?5:1);pass++){
+        fit=solve(gravity.map((g,j)=>g.clone().multiplyScalar(rows[j].distance).addScaledVector(beam,g.dot(mount))))
+        if(!fit)break
+        beam=fit.normal
+        if(beam.dot(fit.center)>0)beam.negate()
+      }
       if(!fit){errors[i]='縦横に傾けてください';continue}
-      beam=fit.normal
-      if(beam.dot(fit.center)>0)beam.negate()
       const height=-beam.dot(fit.center)
       if(beam.dot(nominal)<.5 || height<=0 || fit.rms>height*.05){
         errors[i]='測距軸・高さを確認';continue
       }
     }
-    const points=rows.map(p=>beam.clone().applyQuaternion(p.attitude).multiplyScalar(p.distance))
-    const plane=fitPlane(points)
+    const points=rows.map(p=>beam.clone().multiplyScalar(p.distance).add(mount).applyQuaternion(p.attitude).add(p.position??new V()))
+    const plane=solve(points)
     if(!plane || plane.rms>Math.abs(plane.center.z)*.05){
       errors[i]='支点を固定して縦横に走査';continue
     }
     axes[i]=beam
     cloud.push(...points)
   }
-  const plane=fitPlane(cloud)
+  const plane=solve(cloud)
   if(!plane)return {errors}
   if(plane.normal.z<0)plane.normal.negate()
   if(plane.normal.z<.7 || plane.center.dot(plane.normal)>=0)return {errors,invalid:true}
@@ -126,4 +158,35 @@ export function fitPlane(points) {
   const [a,b]=[0,1,2].sort((i,j)=>m[i][i]-m[j][j])
   if(m[b][b]/points.length<1 || m[b][b]<=m[a][a]*2) return
   return {center,normal:axes[a],rms:Math.sqrt(Math.max(0,m[a][a])/points.length)}
+}
+
+export function worldPose(attitude,position,rotation){
+  return rotation?{q:attitude.clone().premultiply(rotation),position:position.clone().applyQuaternion(rotation)}
+    :{q:attitude.clone(),position:position.clone()}
+}
+
+// Deterministic least-median seed followed by a least squares inlier fit.
+export function robustPlane(points){
+  if(points.length<12)return fitPlane(points)
+  const subset=points.length>256?Array.from({length:256},(_,i)=>points[Math.floor(i*points.length/256)]):points
+  let seed=137,best,median=Infinity
+  function pick(){
+    seed=seed*16807%2147483647
+    return subset[Math.floor(seed*subset.length/2147483647)]
+  }
+  for(let k=0;k<64;k++){
+    const a=pick(),b=pick(),c=pick()
+    const n=b.clone().sub(a).cross(c.clone().sub(a))
+    if(n.lengthSq()<1e-8)continue
+    n.normalize()
+    const d=n.dot(a)
+    const errors=subset.map(p=>Math.abs(n.dot(p)-d)).sort((x,y)=>x-y)
+    const m=errors[Math.floor(errors.length/2)]
+    if(m<median){median=m;best={n,d}}
+  }
+  if(!best)return
+  const inliers=points.filter(p=>Math.abs(best.n.dot(p)-best.d)<=Math.max(1,4.45*median))
+  const plane=fitPlane(inliers)
+  if(plane)plane.rejected=points.length-inliers.length
+  return plane
 }

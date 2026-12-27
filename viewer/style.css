@@ -1,4 +1,11 @@
 *{box-sizing:border-box}
+dialog{width:min(96vw,1440px);max-height:92dvh;background:#0b0b0b;color:#eee;border:1px solid #477b95;padding:12px}
+dialog::backdrop{background:#000a}
+#heat,#results{overflow:auto}
+table{border-collapse:collapse;white-space:nowrap;width:100%;font:13px Consolas,monospace}
+td,th{border:1px solid #444;padding:6px;text-align:right}
+th,td:first-child{background:#123345;position:sticky;left:0}
+.mount input[type=number]{width:55px}
 [hidden]{display:none!important}
 #analysis,#movie{background:#0b0b0b;border-bottom:1px solid #477b95}
 #analysis input[type=number],#movie input[type=number]{width:64px}
@@ -21,10 +28,11 @@ button.active{background:#123345;color:#9cdbff;border-color:#52baff}
 body,h2{margin:0}
 header,nav,label,#summary{display:flex;align-items:center;gap:6px}
 header,nav,#summary{background:#151515;padding:5px 9px;border-bottom:1px solid #444}
-header{height:40px}
+header{min-height:40px;height:auto}
 strong{margin-right:12px}
 a{margin-left:auto;color:#9cdbff}
 main{height:calc(100dvh - 40px);display:grid;grid-template-columns:240px minmax(320px,1fr) 238px;gap:1px;background:#444}
+@media(min-width:901px){body{display:flex;flex-direction:column;height:100dvh}main{flex:1;min-height:0;height:auto}}
 aside{padding:0 9px;background:#0b0b0b;overflow:auto}
 section{display:flex;flex-direction:column;min-height:0;background:black}
 h2{font-size:13px;color:#9cdbff;background:#123345;border-bottom:1px solid #477b95;margin:10px -9px 6px;padding:5px 9px}

@@ -140,7 +140,8 @@ export function setupVideo(api){
         z:(pixels[index]+2*pixels[index+1]+pixels[index+2])/4})
     }
     frames.push(grid)
-    while(frames[0][0].t<t-api.duration())frames.shift()
+    // Keep the analysis interval even while the sensor worker is busy.
+    while(frames[0][0].t<t-api.duration()-10)frames.shift()
   }
   function analyze(w){
     if(!w || job || w.end<=run || !frames.length)return
@@ -166,7 +167,7 @@ export function setupVideo(api){
       job=null
     }
     job.onerror=()=>{job.terminate();job=null;hint('映像解析エラー')}
-    job.postMessage({rows,options:api.options()})
+    job.postMessage({rows,options:{...api.options(),minSpan:w.T*.85,secondary:false}})
   }
   function crests(w,t,color){
     if(!w || w.error || w.warnings.length || Math.abs(t-w.end)>3)return

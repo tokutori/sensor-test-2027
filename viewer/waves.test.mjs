@@ -35,6 +35,11 @@ for(let i=0;i<240;i++)for(let j=0;j<81;j++){
   raster.push({t,x,y,z:120+evaluate(w,x,y,t)})
 }
 verify(raster)
+const uniform=estimate(raster.map(p=>({...p,z:25*Math.cos(2*Math.PI*(p.t-101)*12/((240-1)/15))})))
+assert.equal(uniform.temporal,true)
+assert.equal(uniform.speed,undefined)
+const standing=estimate(raster.map(p=>({...p,z:Math.cos(2*Math.PI*p.x)*Math.cos(2*Math.PI*.8*p.t)})))
+assert.ok(standing.warnings.includes('逆方向の波と識別困難'))
 const corners=[[40,30],[200,40],[250,260],[0,210]]
 const project=transform(corners)
 for(const [i,[u,v]] of [[0,0],[1,0],[1,1],[0,1]].entries())
