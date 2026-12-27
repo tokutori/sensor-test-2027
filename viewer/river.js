@@ -1,3 +1,4 @@
+import {nadirDistance} from './waves.js'
 import {setupVideo} from './video.js'
 const $=id=>document.getElementById(id)
 const val=id=>Number($(id).value)
@@ -20,7 +21,8 @@ export function describe(w,unit){
     '\n残差 '+fmt(w.rms)+' '+unit+'　'+w.n+' 点　'+fmt(w.T)+' s'+
     (w.second?'\n第2波（残差探索） '+describe(w.second,unit):'')
 }
-export function setupRiver(refresh,diagnose){
+export function setupRiver(refresh,diagnose,isCurrent){
+  let cursorSample,nadir
   let tracks=[[],[]],last,worker,result,signature='',current=0
   const selected=()=>tracks[$('probe').selectedIndex]
   const duration=()=>Math.max(3,Math.min(120,val('window')))
@@ -49,10 +51,28 @@ export function setupRiver(refresh,diagnose){
     c.fillText('Z '+Math.round(max)+' mm',6,14)
     c.fillText('Z '+Math.round(min)+' mm',6,61)
   }
+  // The local height is a direct projection. It can be displayed before
+  // the wave worker finishes, and must expire when the laser loses its
+  // return. Keep a separate timestamp for the last interpolated height.
+  function showDistance(){
+    if(!visible())return
+    const data=selected(),follow=$('follow').checked
+    const p=follow?data.at(-1)?.source:cursorSample
+    const fresh=p?.valid && p.height>0 && (follow?isCurrent($('probe').selectedIndex,p):Math.abs(current-p.t)<=.1)
+    let label='反射点の有効な同期測距なし'
+    if(!data.length)label='鉛直距離を推定するには同期した姿勢と測距が必要です'
+    else if(fresh){
+      label='観測 '+p.t.toFixed(3)+' s　反射点までの鉛直距離 '+p.height.toFixed(1)+' mm　水平距離 '+p.horizontal.toFixed(1)+' mm'
+      if(nadir)label+='　／　IMU 直下（単一進行波モデル） '+(nadir.height?
+        nadir.height.toFixed(1)+' mm（推定対象 '+nadir.t.toFixed(3)+' s）':'推定保留')
+    }
+    if($('waterDistance').textContent!==label)$('waterDistance').textContent=label
+  }
   function update(){
     const data=selected()
     if(!visible())return
     if(!data.length){
+      showDistance()
       $('wave').textContent=diagnose($('probe').selectedIndex)
       $('stamp').textContent='有効点なし'
       return
@@ -69,11 +89,17 @@ export function setupRiver(refresh,diagnose){
     signature=key
     const start=current-duration()
     const windowPoints=data.filter(p=>p.t<=current+.000001 && p.t>=start)
+    const sample=windowPoints.at(-1)?.source
+    const measured=sample?.valid && current-sample.t<=.1 && sample.height>0
+    cursorSample=sample
+    showDistance()
     const rows=windowPoints.filter(p=>p.valid).map(({x,y,z,t})=>({x,y,z,t}))
     const span=rows.length?rows.at(-1).t-rows[0].t:0
     const counts='有効 '+rows.length+' / '+windowPoints.length+' 点　'+fmt(span)+' 秒'
     if(rows.length<60 || span<options().minSpan-1e-8){
       result=null
+      nadir=undefined
+      showDistance()
       $('spectrum').getContext('2d').clearRect(0,0,300,90)
       $('wave').textContent=counts+'（最低60点・'+fmt(options().minSpan)+'秒）'
       $('quality').textContent=!$('follow').checked?'「最新」をオンにするか、時刻を進めてください':
@@ -86,9 +112,12 @@ export function setupRiver(refresh,diagnose){
     catch(e){$('wave').textContent='解析を開始できません　'+e.message;return}
     worker=job
     job.onmessage=({data:w})=>{
+      if(worker!==job)return
       job.terminate()
       worker=null
       result=w.error?null:w
+      nadir={t:sample?.t,height:measured?nadirDistance(w,rows,sample.imuPosition,sample.t):undefined}
+      showDistance()
       $('wave').textContent=describe(w,'mm')+(result && !w.temporal?'　前後半の位相差 '+(Number.isFinite(w.phaseGap)?fmt(w.phaseGap)+'°':'—'):'')
       $('quality').textContent=w.error?counts:w.temporal?w.warnings.join(' / '):
         'Δf ≈ '+(1/w.T).toFixed(3)+' Hz　範囲目安 '+fmt(w.width)+' × '+fmt(w.narrow)+' m　再訪 '+w.repeated+' 区画　'+(w.warnings.join(' / ')||'単一進行波モデル・方向は +X → +Y')
@@ -100,14 +129,24 @@ export function setupRiver(refresh,diagnose){
       c.fillStyle='#eee'
       c.fillText('R²  0 Hz                  '+options().maxHz+' Hz',3,84)
     }
-    job.onerror=e=>{job.terminate();worker=null;result=null;$('wave').textContent='解析エラー　'+(e.message||'waves.js の読み込みを確認してください')}
+    job.onerror=e=>{
+      if(worker!==job)return
+      job.terminate()
+      worker=null
+      result=null
+      nadir=undefined
+      showDistance()
+      $('wave').textContent='解析エラー　'+(e.message||'waves.js の読み込みを確認してください')
+    }
     job.postMessage({rows,options:options()})
   }
   function invalidate(){
     signature=''
+    cursorSample=nadir=undefined
     result=null
     worker?.terminate()
     worker=null
+    $('waterDistance').textContent=''
     $('wave').textContent='解析待ち'
     $('quality').textContent=''
     $('spectrum').getContext('2d').clearRect(0,0,300,90)
@@ -135,8 +174,8 @@ export function setupRiver(refresh,diagnose){
     refresh()
   }
   $('points').onclick=()=>{
-    const lines=['time_us,sensor,x_m,y_m,z_mm,raw_mm,corrected_mm,tilt_deg,floor_candidate']
-    tracks.forEach((track,i)=>{for(const p of track)lines.push([Math.round(p.t*1e6),i?'mb1240':'tsd20',p.x,p.y,p.z,p.raw,p.distance,p.angle,+p.valid].join(','))})
+    const lines=['time_us,sensor,x_m,y_m,z_mm,raw_mm,corrected_mm,tilt_deg,floor_candidate,vertical_mm,horizontal_mm']
+    tracks.forEach((track,i)=>{for(const p of track)lines.push([Math.round(p.t*1e6),i?'mb1240':'tsd20',p.x,p.y,p.z,p.raw,p.distance,p.angle,+p.valid,p.valid?p.source.height:undefined,p.valid?p.source.horizontal:undefined].join(','))})
     download(new Blob([lines.join('\r\n')],{type:'text/csv'}),'points.csv')
   }
   setInterval(update,1200)
@@ -177,6 +216,6 @@ export function setupRiver(refresh,diagnose){
       while(b && track[b-1].t>=start)b--
       return track.slice(b,a)
     },
-    update
+    showDistance,update
   }
 }

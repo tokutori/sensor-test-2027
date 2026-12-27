@@ -3,7 +3,10 @@
 #sensorSwitches label{justify-content:start;gap:2px;font-size:12px;white-space:nowrap}
 #sensorSwitches label:has(input:checked){background:#123345;color:#9cdbff}
 #activeCal{color:#90ed96}
-#levelState{color:#ffba3c}
+#levelState,#stages{color:#ffba3c}
+#guide{position:absolute;z-index:1;top:14px;left:50%;transform:translateX(-50%);width:max-content;max-width:74%;padding:10px 14px;background:#102335f5;border:1px solid #52baff;color:#eef9ff;font-size:16px;pointer-events:none}
+#waterDistance{font-variant-numeric:tabular-nums;color:#9cdbff}
+summary{cursor:pointer;color:#9cdbff}
 #level{background:#123345;border-color:#52baff}
 #extras output{font-size:12px}
 dialog{width:min(96vw,1440px);max-height:92dvh;background:#0b0b0b;color:#eee;border:1px solid #477b95;padding:12px}
@@ -63,3 +66,100 @@ small{bottom:8px}
 #summary{border-top:1px solid #444;justify-content:space-around}
 nav b{color:#9cdbff;margin-right:auto}
 @media(max-width:900px){main{display:flex;flex-direction:column;height:auto}section{order:-1;height:62vh}header,nav{height:auto;flex-wrap:wrap}aside{overflow:visible}}
+
+/* Guided floor acquisition */
+button.primary{background:#70d7bb;color:#06241d;border:1px solid #83e5cb;font-weight:700}
+button.primary:hover{background:#94ecd3}
+button:disabled{opacity:.55;cursor:default}
+#wizard{color:#edf6ff;background:#0b1722;width:min(94vw,900px);max-height:96dvh;border:1px solid #385569;border-radius:18px;padding:0;box-shadow:0 24px 100px #0009;font:15px/1.55 system-ui;overflow:auto}
+#wizard::backdrop{background:rgba(0,6,12,.84)}
+#wizard button{padding:10px 17px;border-radius:8px;min-height:44px}
+#wizard button:not(.primary){border-color:#40586a;background:#162b3b;color:#d3ecff}
+#wizard button:not(.primary):hover{background:#21425a}
+.wiz-head,.wiz-foot,#wizFiles{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:16px 26px}
+.wiz-head{border-bottom:1px solid #273d4d}
+#wizard h1{font-size:20px;margin:0 auto 0 0}
+#wizSource{font-size:13px;color:#afc4d5}
+#wizard #wizClose{min-height:32px;padding:5px 12px;font-size:13px}
+#steps{list-style:none;display:flex;gap:10px;margin:22px 26px 0;padding:0}
+#steps li{flex:1;display:flex;align-items:center;gap:10px;border-bottom:3px solid #273d4d;color:#a2b6c8;padding:0 0 12px}
+#steps b{border:1px solid #466073;border-radius:50%;width:29px;line-height:27px;text-align:center}
+#steps div{font-weight:700;font-size:17px}
+#steps span{display:inline-block;font-weight:400;font-size:12px;margin-left:9px}
+#steps .now{color:#91d4ff;border-color:#7dcaff}
+#steps .now b{background:#91d4ff;color:#112637}
+#steps .done{color:#7cdec0;border-color:#4da890}
+.wiz-main{display:grid;grid-template-columns:39% 1fr;align-items:center;gap:24px;padding:22px 28px}
+#dial svg{display:block;width:100%;max-height:36dvh}
+.legend{display:flex;gap:20px;justify-content:center;color:#8ed3ff;font-size:13px}
+#corners circle{vector-effect:non-scaling-stroke;stroke-width:1.5}
+#boardState{text-align:center;color:#aac1d3;font-size:13px;font-variant-numeric:tabular-nums}
+.legend span+span,#wizPhase{color:#74e3c2}
+#wizPhase{font-size:14px;letter-spacing:.06em;font-weight:600}
+#wizard h3{font-size:clamp(23px,2.45vw,34px);line-height:1.4;margin:9px 0;text-wrap:balance}
+#wizard p{color:#b6cbdc;font-size:15px;margin:6px 0 14px}
+#wizard .warn{color:#ffc468}
+#wizard .good{color:#83e1c3}
+#inputState,#pace,#coverage{font-size:13px;color:#aac1d3}
+#progressArea{margin-bottom:12px}
+#wizProgress{width:100%;height:10px;accent-color:#6aded0}
+.meters{display:grid;grid-template-columns:repeat(3,1fr);background:#132634;border:1px solid #2b4050;border-radius:10px;margin:10px 0;padding:10px 0}
+.meters div{padding:0 12px;color:#a7bfd1;font-size:13px}
+.meters div+div{border-left:1px solid #345166}
+.meters output{display:block;white-space:nowrap;font:bold 19px/1.6 system-ui;font-variant-numeric:tabular-nums}
+#wizResult,#wizReport{margin:0 26px 12px;white-space:pre-line}
+#wizDetail{white-space:pre-wrap;overflow-wrap:anywhere;max-height:30dvh;overflow:auto;font:13px/1.65 system-ui}
+#wizFiles{padding-top:0;font-size:13px;color:#b6cbdc}
+#wizFiles:empty{display:none}
+#wizard #wizFiles button{padding:5px 10px;min-height:34px;font-size:13px}
+.wiz-foot{justify-content:flex-end;border-top:1px solid #2b4152;background:#0d1e2b}
+#wizRetry{margin-right:auto}
+@media(max-width:690px){
+  #wizard{width:98vw;max-height:98dvh}
+  .wiz-main{grid-template-columns:1fr;gap:14px;padding:12px 18px}
+  #dial svg{max-height:21dvh}
+  .wiz-foot{position:sticky;bottom:0;z-index:1}
+  #wizard .wiz-main{gap:9px;padding-block:9px}
+  #wizard #areaChoice{margin-top:10px;gap:5px}
+  .wiz-head,.wiz-foot,#wizFiles{padding:10px 14px}
+  #steps{margin:12px 14px 0}
+  #steps li{gap:6px;padding-bottom:6px}
+  #steps div{font-size:15px}
+  #steps span{display:block;margin:0}
+  .meters div{padding:0 7px}
+  .meters output{font-size:16px}
+  #wizSource{order:3;width:100%}
+  #wizard button{font-size:14px;padding:8px 12px}
+  #wizard h3{font-size:23px}
+  #wizard p{font-size:14px}
+  #wizPhase{font-size:13px}
+  #wizResult,#wizReport{margin:0 14px 10px}
+}
+
+#areaChoice{margin:14px 26px 0;justify-content:flex-start;gap:12px;flex-wrap:wrap;color:#b6cbdc;font-size:14px}
+#floorArea{max-width:100%;background:#132634;border:1px solid #3c5666;border-radius:6px;padding:7px}
+#areaChoice+#steps{margin-top:14px}
+#wizard #wizReset{border:none;background:none;color:#afc4d5;padding:5px 8px}
+
+#viewTools{gap:12px;background:#101d29;border-color:#233c4e}
+#viewTools .angles{display:flex}
+#viewTools button,#viewTools select{background:#172c3e;border-color:#3c576c}
+#viewTools button+button{border-left:0}
+#viewTools button.active{background:#24618a;color:white}
+#viewTools button:hover{background:#33556f}
+#viewTools input{accent-color:#70d7bb}
+#viewTools label{white-space:nowrap}
+#compass{position:absolute;right:10px;top:10px;width:82px;pointer-events:none}
+#gridLabel{color:#b8def6}
+#view small,#overlay{background:#08131ec9;border-radius:5px;padding:4px 7px}
+@media(max-width:480px){#areaChoice{margin-inline:14px}#floorArea{font-size:13px;width:100%}}
+@media(max-width:650px){.viewHelp{display:none}#viewTools{gap:5px}#view small{font-size:10px}#compass{width:62px}#viewTools select{max-width:100px}}
+
+main.wide{display:flex;flex-direction:column}
+main.wide aside{display:none}
+main.wide section{flex:1}
+@media(max-width:900px){main.wide{height:88dvh}}
+
+#rawRanges{padding:5px 10px;background:#101d29}
+#rawRanges nav{padding:6px 0;background:none}
+#bandResult{white-space:pre-line;color:#c9e4f7;font-size:13px;line-height:1.8}

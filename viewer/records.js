@@ -135,11 +135,104 @@ export function validateCalibration(c){
   return {version:1,calibrated:c.calibrated,rotation:[...c.rotation],imu:[...c.imu],axis:c.axis,
     sensors:c.sensors.map(s=>({id:s.id,axis:[...s.axis],mount:[...s.mount],effective:s.effective??!c.calibrated,offset:s.offset,delayMs:s.delayMs}))}
 }
+// The heights label the operator's targets only. None is a known input to
+// the calibration. Missing fields retain the original guided CSV sequence.
+export function floorHeights(square,startMm,secondMm){
+  if(!square)return [500,1000,2000]
+  if(startMm===500)return [500,1000]
+  return secondMm===1000?[200,1000]:[200,500,1000]
+}
 export function validateSettings(m){
   if(![5,6].includes(m?.imu) || ![0,1].includes(m.mode) || ![0,1].includes(m.position) ||
     !Number.isFinite(m.acc) || !Number.isFinite(m.gyro) || m.acc<1 || m.gyro<=0 ||
     !Number.isFinite(m.limit) || m.limit<0 || m.limit>89)throw Error('計測設定が不正です')
-  return {imu:m.imu,mode:m.mode,position:m.position,acc:m.acc,gyro:m.gyro,limit:m.limit,
+  const validated={imu:m.imu,mode:m.mode,position:m.position,acc:m.acc,gyro:m.gyro,limit:m.limit,
     calibration:validateCalibration(m.calibration)}
+  if(m.floor!==undefined){
+    const {version,group,stage,targetMm,square,splitUs,endUs,axis,delayMs,imuMount,startMm,secondMm}=m.floor??{}
+    const heights=floorHeights(square,startMm,secondMm)
+    if(version!==1 || typeof group!=='string' || !/^[a-f0-9-]{36}$/.test(group) ||
+       ![1,2,3].includes(stage) || typeof square!=='boolean' ||
+       stage>heights.length || targetMm!==heights[stage-1] || startMm!==undefined && startMm!==heights[0] ||
+       secondMm!==undefined && secondMm!==heights[1] ||
+       imuMount!==undefined && !(Array.isArray(imuMount) && imuMount.length===3 && imuMount.every(Number.isFinite)) ||
+       !Number.isSafeInteger(splitUs) || splitUs<=0 || !Number.isSafeInteger(endUs) || endUs<=splitUs ||
+       !/^[+-][XYZ]$/.test(axis) || !Number.isFinite(delayMs) || delayMs<0 || delayMs>500)
+      throw Error('床面走査の高さ・区間・設定を確認してください')
+    validated.floor={version,group,stage,targetMm,square,splitUs,endUs,axis,delayMs}
+    if(imuMount)validated.floor.imuMount=[...imuMount]
+    if(startMm!==undefined)validated.floor.startMm=startMm
+    if(secondMm!==undefined)validated.floor.secondMm=secondMm
+  }
+  return validated
 }
 export const captureHeader=m=>'S27META1'+JSON.stringify(validateSettings(m))+'\n'
+
+// Preserve the bridge's all-channel CSV (including invalid readings). Only
+// the first data row carries the settings. Keep every row rectangular, and
+// process in blocks so long captures never need a single giant JS string.
+export async function captureCsv(blob,settings){
+  const m=validateSettings(settings),floor=m.floor
+  const encoded=btoa(JSON.stringify(m))
+  const parts=[],decoder=new TextDecoder('utf-8',{fatal:true})
+  const chunk=1024*1024
+  let pending='',line=0
+  for(let at=0;at<blob.size;at+=chunk){
+    const last=at+chunk>=blob.size
+    const text=pending+decoder.decode(await blob.slice(at,at+chunk).arrayBuffer(),{stream:!last})
+    const lines=text.split('\n')
+    pending=last?'':lines.pop()
+    for(let i=0;i<lines.length;i++){
+      const row=lines[i].replace(/\r$/,'')
+      if(!row){lines[i]='';continue}
+      if(line===0){
+        if(!row.startsWith('time_us,seq,channel,'))throw Error('生データのCSV形式を確認してください')
+        lines[i]=row+(floor?',floor_stage,floor_target_mm,floor_pass':'')+',settings_base64\r\n'
+      }else{
+        let tag=''
+        if(floor){
+          const time=Number(row.slice(0,row.indexOf(',')))
+          const pass=time>floor.endUs?'':time<floor.splitUs?1:2
+          tag=','+floor.stage+','+floor.targetMm+','+pass
+        }
+        lines[i]=row+tag+','+(line===1?encoded:'')+'\r\n'
+      }
+      line++
+    }
+    parts.push(new Blob([lines.join('')]))
+  }
+  if(line<2)throw Error('保存できる記録がありません')
+  return new Blob(['\ufeff',...parts],{type:'text/csv;charset=utf-8'})
+}
+
+// Summaries of raw slant range require no IMU. A band selects returns by
+// distance only, independently of calibration and the reflecting material.
+export function rangeBand(attempts,min,max){
+  if(!Number.isFinite(min) || !Number.isFinite(max) || min<50 || max>20000 || min>=max)
+    throw Error('斜距離範囲は 50〜20000 mm で下限を上限より小さくしてください')
+  if(!attempts.length)throw Error('TSD20 の記録なし')
+  const ordered=attempts.slice().sort((a,b)=>a.recorded-b.recorded)
+  const start=ordered[0].recorded
+  const valid=ordered.filter(p=>rangeCheck(1,p.status,p.raw,p.raw).valid)
+  const selected=valid.filter(p=>p.raw>=min && p.raw<=max)
+  function summary(points){
+    if(!points.length)return {count:0}
+    const d=points.map(p=>p.raw).sort((a,b)=>a-b)
+    const quantile=q=>{
+      const x=q*(d.length-1),i=Math.floor(x)
+      return d[i]+(x-i)*(d[Math.ceil(x)]-d[i])
+    }
+    let maxInterval=0
+    for(let i=1;i<points.length;i++)maxInterval=Math.max(maxInterval,points[i].recorded-points[i-1].recorded)
+    return {count:points.length,start:points[0].recorded-start,end:points.at(-1).recorded-start,maxInterval,
+      min:d[0],p05:quantile(.05),median:quantile(.5),p95:quantile(.95),max:d.at(-1)}
+  }
+  const visits=[]
+  for(const p of selected){
+    if(!visits.length || p.recorded-visits.at(-1).at(-1).recorded>.5)visits.push([])
+    visits.at(-1).push(p)
+  }
+  return {seconds:ordered.at(-1).recorded-start,attempts:ordered.length,
+    failed:ordered.filter(p=>p.status!==0).length,upper:ordered.filter(p=>p.raw===20000).length,
+    valid:valid.length,band:[min,max],selected:summary(selected),visits:visits.map(summary)}
+}

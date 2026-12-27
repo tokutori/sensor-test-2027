@@ -74,4 +74,28 @@ assert.throws(()=>solveFloor([Array(100).fill(reference[60]),[]],nominal,fixed))
 assert.throws(()=>solveFloor([sweep(nominal,zero(),20,.02),[]],nominal,fixed))
 const narrow=[...sweep(nominal,zero(),20,1),reference[0],reference[120]]
 assert.throws(()=>solveFloor([narrow,[]],nominal,fixed),/角幅/)
+// A stationary interval with a small systematic range bias must not
+// overwhelm the well-excited part of the sweep.
+const dwell=reference.map(p=>({...p}))
+for(let j=0;j<500;j++)dwell.push({...reference[60],raw:reference[60].raw+6})
+const held=solveFloor([dwell],nominal)
+near(held.height,height,2)
+near(held.sensors[0].offset,-20,2)
+near(held.sensors[0].axis.angleTo(nominal),0,.001)
+
+// Validate a complete repeated sweep for both instruments, including
+// independent heights and known sensor positions.
+const timed=group=>[...group,...group].map((p,i)=>({...p,t:i/50}))
+const high=groups.map((rows,i)=>timed(rows.map(p=>({...p,
+  raw:p.raw+800/-axes[i].clone().applyQuaternion(p.attitude).z}))))
+const multiple=solveFloor(groups.map(timed),nominal,{mounts,effective:false,additional:[high]})
+near(multiple.heights[0],1000)
+near(multiple.heights[1],1800)
+near(multiple.sensors[1].offset,-biases[1])
+near(multiple.sensors[1].axis.angleTo(axes[1]),0,.0001)
+assert.throws(()=>solveFloor([timed(reference)],nominal,{additional:[[timed(reference),timed(reference)]]}),/同じ測距器/)
+assert.throws(()=>solveFloor([timed(reference).reverse()],nominal),/時刻/)
+assert.throws(()=>solveFloor([timed(reference).map(p=>({...p,t:1}))],nominal),/前半/)
+assert.throws(()=>solveFloor([timed(reference).map(p=>({...p,raw:50}))],nominal))
+
 console.log('floor calibration tests passed')

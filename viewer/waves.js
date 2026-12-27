@@ -5,6 +5,22 @@ export function evaluate(w,x,y,t) {
   const phase=tau*(w.kx*x+w.ky*y-w.f*(t-w.start))
   return w.c*Math.cos(phase)+w.s*Math.sin(phase)
 }
+// Horizontal coordinates in m, vertical in mm. Only interpolate inside
+// the sampled footprint. An angular gap >= pi puts the query outside
+// (or on the edge of) the convex hull. Do not extrapolate through outages.
+export function nadirDistance(w,rows,imu,t){
+  if(!w || w.error || w.temporal || w.warnings.length || w.second ||
+     !(t>=w.start && t<=w.end) || rows.length<3)return
+  const x=imu.x/1000,y=imu.y/1000
+  const angles=rows.filter(p=>p.x!==x || p.y!==y)
+    .map(p=>Math.atan2(p.y-y,p.x-x)).sort((a,b)=>a-b)
+  if(angles.length<3)return
+  const gap=angles.reduce((m,a,i)=>Math.max(m,a-(i?angles[i-1]:angles.at(-1)-tau)),0)
+  if(!(gap<Math.PI))return
+  const distance=imu.z-w.mean-evaluate(w,x,y,t)
+  if(distance>0 && Number.isFinite(distance))return distance
+}
+
 function prepare(points,start) {
   const n=points.length, z=points.reduce((s,p)=>s+p.z,0)/n
   const rows=points.map(p=>[tau*p.x,tau*p.y,tau*(p.t-start),p.z-z])

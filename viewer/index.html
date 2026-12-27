@@ -4,9 +4,75 @@
 <link rel="stylesheet" href="style.css">
 <header><strong>S27　/　姿勢・測距</strong>
 <select id="source"><option>USB LIVE</option><option>DEMO</option><option>記録再解析</option></select>
+<button id="wizardOpen" class="primary">床面校正</button>
 <button id="open">記録を開く</button><input type="file" hidden id="file" accept=".s27,.csv">
 <span id="storage"></span>
 <button id="hold" hidden>鉛直に固定</button><button id="pause">計測停止</button><span id="status">待機中</span><a id="capture">生データ CSV</a><select id="sessions" hidden aria-label="保存区間"></select></header>
+<dialog id="wizard" aria-labelledby="floorTitle">
+  <div class="wiz-head"><h1 id="floorTitle">床面校正</h1><span id="wizSource"></span><button id="wizClose" aria-label="校正画面を閉じる">閉じる</button></div>
+  <label id="areaChoice">水平面と設置高<select id="floorArea">
+    <option value="small">50 cm 四方　20 cm → 50 cm（＋1 m）</option>
+    <option value="smallSpan">50 cm 四方　20 cm → 1 m</option>
+    <option value="smallHigh">50 cm 四方　50 cm → 1 m</option>
+    <option value="wide">広い床　50 cm → 1 m（＋2 m）</option>
+  </select></label>
+  <ol id="steps">
+    <li><b>1</b><div>50 cm<span>基本</span></div></li>
+    <li><b>2</b><div>1 m<span>基本</span></div></li>
+    <li><b>3</b><div>2 m<span>任意</span></div></li>
+  </ol>
+  <div class="wiz-main">
+    <div id="dial">
+      <svg viewBox="-150 -150 300 300" role="img" aria-label="傾きの現在位置と目標位置">
+        <g id="roundDial" fill="none" stroke="#355369">
+          <circle r="114" fill="#0b1926"/><circle r="87"/><circle r="44" stroke-dasharray="3 5"/>
+          <path d="M-114 0H114M0 -114V114"/>
+        </g>
+        <g id="squareDial" fill="none" stroke="#355369">
+          <rect x="-110" y="-110" width="220" height="220" fill="#0b1926" stroke="#7398af"/>
+          <rect x="-88" y="-88" width="176" height="176" stroke-dasharray="4 4"/>
+          <path d="M-110 0H110M0 -110V110M-88 -88L88 88M88 -88L-88 88"/>
+          <g id="corners" stroke="#75b7c8">
+            <circle cx="-1" cy="-1" r=".08"/><circle cx="1" cy="-1" r=".08"/>
+            <circle cx="1" cy="1" r=".08"/><circle cx="-1" cy="1" r=".08"/>
+          </g>
+        </g>
+        <g fill="#aac0d1" font-size="14" text-anchor="middle" font-weight="600">
+          <text id="north" y="-125">+Y</text><text id="south" y="137">−Y</text>
+          <text id="east" x="134" y="5">+X</text><text id="west" x="-134" y="5">−X</text>
+        </g>
+        <g id="aim" stroke="#61e1b2" stroke-width="2" fill="#164538"><circle r="17"/><circle r="12" fill="none"/></g>
+        <circle id="dot" r="7" fill="#8ed3ff" stroke="white" stroke-width="2"/>
+      </svg>
+      <div class="legend"><span id="dotLabel">● 現在の傾き</span><span>◎ 目標</span></div>
+      <div id="boardState" hidden></div>
+    </div>
+    <div class="wiz-info">
+      <div id="wizPhase"></div>
+      <h3 id="action" aria-live="polite"></h3>
+      <p id="how"></p>
+      <div id="progressArea" hidden><progress id="wizProgress" value="0" max="18"></progress><div id="pace"></div><div id="coverage"></div></div>
+      <div class="meters">
+        <div>斜距離<output id="liveRange">—</output></div>
+        <div>傾斜角<output id="liveTilt">—</output></div>
+        <div>角速度<output id="liveRate">—</output></div>
+      </div>
+      <div id="inputState"></div>
+    </div>
+  </div>
+  <div id="wizResult" hidden></div>
+  <details id="wizReport" hidden><summary>推定値と採否の詳細</summary><button id="wizDecisions" hidden>点ごとの判定を保存（CSV）</button><pre id="wizDetail"></pre></details>
+  <div id="wizFiles"></div>
+  <div class="wiz-foot">
+    <button id="wizReset">最初から</button>
+    <button id="wizRetry">この高さを再測定</button>
+    <button id="wizBack">2段階に戻る</button>
+    <button id="wizExtra">2 m を追加</button>
+    <button id="wizApply" class="primary">校正</button>
+    <button id="wizStart" class="primary"></button>
+    <button id="wizFinish" class="primary">測定画面へ</button>
+  </div>
+</dialog>
 <main>
 <aside>
 <h2>センサー表示</h2>
@@ -20,28 +86,42 @@
 <label>LSB / (°/s)<input id="gyro" type="number" min="0.01" step="any" value="131"></label>
 <button id="reset">原点・姿勢をリセット</button>
 <p id="note"></p>
-<h2>02　手動校正</h2>
+<h2>02　床面校正</h2><button id="coachOpen" class="primary">手順に沿って校正</button>
 <div id="activeCal"></div>
 <button id="jsonOut">校正 JSON ↓</button><button id="jsonIn">校正 JSON 読込</button><input hidden id="jsonFile" type="file" accept=".json">
-<p>以下は校正用の下書きです。XYZ は回転中心からの機体座標（mm）。高さを固定して水平な床だけを前後左右に走査し、「校正」で確定してください。</p>
+<details id="manual"><summary>詳細設定・手動走査</summary>
+<p>以下は校正用の下書きです。XYZ は回転中心からの機体座標（mm）。支点を固定し、水平な床を前後左右に2回走査してください。「校正」で推定し、前後半の再現性を確認します。</p>
 <label class="mount">IMU XYZ<input id="ix" type="number" value="0" step="any"><input id="iy" type="number" value="0" step="any"><input id="iz" type="number" value="0" step="any"></label>
 <label>基準軸<select id="axis"><option>-Z</option><option>+Z</option><option>+X</option><option>-X</option><option>+Y</option><option>-Y</option></select></label>
 <label>各測距軸も推定<input type="checkbox" id="learnAxes" checked></label>
 <label>実効原点を推定<input id="effective" type="checkbox" checked></label>
+<label>手持ちの鉛直変位補正（試験用）<input type="checkbox" id="handheld"></label>
+<p>手持ち補正には6軸融合を使用します。開始時と終了時に0.2秒以上静止し、姿勢を変えるたびに静止してください。1回の移動は1.5秒以内です。診断欄の XYZ は手持ち補正時は IMU 基準、通常は支点基準です。</p>
 <div id="cal"></div>
-<p>距離入力は不要です。各12点以上、傾斜角の幅12°以上が必要です。使わない測距器は校正対象から外してください。実効原点の推定時は軸方向の位置ずれも加算補正に含みます。オフの場合は実測した測距器 XYZ を入力してください。</p>
+<p>距離入力は不要です。各走査の前半と後半に各12点以上、傾斜角の幅12°以上が必要です。使わない測距器は校正対象から外してください。実効原点の推定時は軸方向の位置ずれも加算補正に含みます。オフの場合は実測した測距器 XYZ を入力してください。</p>
+<label>固定支点の走査案内<input id="guided" type="checkbox"></label>
 <button id="startFloor">床の走査を開始</button>
+<details><summary>複数の高さで校正</summary>
+<p>50 cm四方なら約20 cm、50 cm、任意で1 m、広い床なら約50 cm、1 m、任意で2 mの順に走査します。最後の高さを除き、各走査の終了時に「走査を保持」を押し、最後に「校正」を押します。高さの入力は不要です。保持した走査はこのページ内だけで使用します。</p>
+<button id="stage">走査を保持</button></details>
+<p id="stages" role="status"></p><button id="clearStages" hidden>保持を解除</button>
 <button id="level">校正</button>
 <button id="discard">下書きを戻す</button>
-<p id="levelState" role="status"></p><p id="diagnostics" style="white-space:pre-line"></p>
-<h2>03　床の抽出</h2>
+<p id="levelState" role="status"></p><button id="decisionOut" hidden>点ごとの判定を保存（CSV）</button><p id="diagnostics" style="white-space:pre-line"></p>
+</details><h2>03　床の抽出</h2>
 <label>許容傾斜 °<input type="number" id="limit" min="0" max="89" value="35"></label>
 <p>鉛直下向きが 0°。角度内の有効点を床候補として記録します。</p>
 <button id="save">床候補 CSV ↓</button>
 <button id="evaluate">全期間の測距性能</button>
 </aside>
 <section>
-<nav><b>3D VIEW</b><button id="river">水面解析</button><button id="camera">映像比較</button><button id="home">視点を戻す</button><button id="clear">点群を消去</button><label><input type="checkbox" id="floorOnly">床候補のみ</label></nav>
+<nav><b>3D VIEW</b><button id="river">水面解析</button><button id="camera">映像比較</button><button id="wideView" aria-pressed="false">表示を拡大</button><button id="home">視点を戻す</button><button id="clear">点群を消去</button><label><input type="checkbox" id="floorOnly">床候補のみ</label></nav>
+<nav id="viewTools" aria-label="3D表示の調整">
+<div class="angles"><button data-angle="oblique">斜め</button><button data-angle="top">上面</button><button data-angle="front">正面</button><button data-angle="side">側面</button></div>
+<label><input id="autoScale" type="checkbox" checked>自動縮尺</label>
+<label><input id="cloudOnly" type="checkbox">点群のみ</label>
+<label>格子<select id="gridLevel"><option value="points">点群の高さ</option><option value="origin">Z = 0</option><option value="off">非表示</option></select></label>
+</nav>
 <dialog id="performance">
 <nav><b>測距性能　/　全期間</b><button id="closePerf">閉じる</button></nav>
 <nav>
@@ -62,9 +142,15 @@
 <label>窓 s<input id="window" type="number" min="3" max="120" value="16"></label>
 <label>上限 Hz<input id="hz" type="number" min=".1" max="30" value="3"></label>
 <label>最短波長 m<input id="lambda" type="number" min=".01" value=".5"></label>
-<button id="points">XYZT CSV ↓</button><button id="again" hidden>設定で再計算</button></nav>
+<button id="points">XYZT CSV ↓</button><button id="again" hidden>設定で再計算</button><button id="useSaved" hidden>保存済み校正で再計算</button></nav>
 <canvas id="history" width="900" height="64" title="高さ Z の履歴（mm）。クリックで時刻を選択"></canvas>
 <nav><label><input id="follow" type="checkbox" checked>最新</label><input id="cursor" type="range" step=".001" min="0" max="1" value="0"><output id="stamp"></output></nav>
+<nav id="waterDistance"></nav>
+<details id="rawRanges"><summary>TSD20　生の斜距離の集計（全期間）</summary>
+<nav><label>下限 mm<input id="bandMin" type="number" min="50" max="19999" value="50"></label>
+<label>上限 mm<input id="bandMax" type="number" min="51" max="20000" value="20000"></label>
+<button id="near12">12 m 付近</button><button id="allRanges">全範囲</button><button id="bandRun">集計</button></nav>
+<div id="bandResult" role="status"></div></details>
 <div class="report"><canvas id="spectrum" width="300" height="90"></canvas><div id="wave"></div></div>
 <small id="quality"></small>
 </div>
@@ -77,7 +163,13 @@
 <input id="seek" type="range" min="0" max="1" step=".01" value="0">
 <div id="compare"></div><button id="metrics">比較結果 CSV ↓</button>
 </div>
-<div id="view"><div id="overlay"></div><small>World XY 固定格子 250 mm ・ Z=0　/　紫 ↑ IMU 鉛直　/　ドラッグ 回転・ホイール 拡縮</small></div>
+<div id="view"><div hidden id="guide" role="status"></div><div id="overlay"></div><svg id="compass" viewBox="-42 -42 84 84" role="img" aria-label="世界座標系の向き">
+  <circle r="40" fill="#091725" stroke="#2b455a"/>
+  <g color="#ff8487"><line id="line-x" stroke="currentColor" stroke-width="2"/><text id="tip-x" fill="currentColor" text-anchor="middle" font-weight="700">X</text></g>
+  <g color="#75e1b5"><line id="line-y" stroke="currentColor" stroke-width="2"/><text id="tip-y" fill="currentColor" text-anchor="middle" font-weight="700">Y</text></g>
+  <g color="#79bfff"><line id="line-z" stroke="currentColor" stroke-width="2"/><text id="tip-z" fill="currentColor" text-anchor="middle" font-weight="700">Z</text></g>
+</svg>
+<small><span id="gridLabel"></span><span class="viewHelp">　／　ドラッグで回転・右ドラッグで移動・ホイールで拡縮</span></small></div>
 <div id="summary"></div>
 </section>
 <aside>
