@@ -1,6 +1,66 @@
 import {Vector3 as V,Quaternion as Q} from './three.js'
 import {rangeCheck,floorHeights} from './records.js'
 
+// Estimate vertical acceleration noise at rest. Compare single samples with
+// 40 ms block means so oversampled or correlated readings do not spuriously
+// increase confidence. Power is in g² s, variance of the rest mean in g².
+function restNoise(data,project){
+  const dt=(data.at(-1).t-data[0].t)/(data.length-1)
+  const width=Math.max(1,Math.round(.04/dt))
+  function power(n){
+    let count=0,mean=0,m2=0
+    // Overlap blocks to avoid depending on the phase of periodic vibration.
+    const step=Math.max(1,Math.round(n/4))
+    for(let i=0;i+n<=data.length;i+=step){
+      let sum=0
+      for(let j=i;j<i+n;j++)sum+=project(data[j])
+      const x=sum/n,delta=x-mean
+      count++
+      mean+=delta/count
+      m2+=delta*(x-mean)
+    }
+    return count>1?m2/(count-1)*dt*n:0
+  }
+  const density=Math.max(power(1),power(width))
+  return {density,meanVariance:density/(data.length*dt)}
+}
+
+// Remove the local linear trend from 40 ms acceleration means. For
+// independent, equal-variance means, subtracting the centered five-block
+// average leaves 4/5 of the variance. Slide the window to cover all phases.
+function vibration(data,from,to){
+  const dt=(data[to].t-data[from].t)/(to-from)
+  const width=Math.max(1,Math.round(.04/dt))
+  let count=0,sum=0
+  for(let i=from;i+5*width<=to;i+=Math.max(1,Math.round(width/4))){
+    let all=0,center=0
+    for(let j=0;j<5*width;j++){
+      const x=data[i+j+1].vertical
+      all+=x
+      if(j>=2*width && j<3*width)center+=x
+    }
+    sum+=((center-all/5)/width)**2
+    count++
+  }
+  return count?sum/(.8*count)*width*dt:0
+}
+
+// With zero velocity at both ends the displacement kernel is T/2 - t.
+// Its squared integral is T³/12. A linear endpoint bias contributes T²/12
+// times the difference of the two rest means. This excludes systematic drift.
+function motionNoise(T,left,right,moving=0){
+  const a=left.accelNoise,b=right.accelNoise
+  const density=Math.max((a.density+b.density)/2,moving)
+  return 9806.65*Math.sqrt(density*T**3/12+
+    (a.meanVariance+b.meanVariance)*(T*T/12)**2)
+}
+
+// Use the minimum residual tolerance of the floor fit as the noise budget
+// for a single displacement. The fit and split-sweep tests still apply.
+function motionWarning(mm){
+  if(!(mm<=8))return '鉛直変位の推定雑音 '+mm.toFixed(1)+' mm（上限 8 mm）。途中で一度、約 1 秒静止してから目標へ進んでください'
+}
+
 // Integrate the IMU's vertical acceleration only between observed rests.
 // Interpolate the two stationary biases, then subtract the remaining mean
 // acceleration so that both endpoint velocities are zero (ZUPT).
@@ -10,8 +70,9 @@ export function verticalMotion(tape,bounds){
   function endStop(){
     const end=samples.length-1
     if(start>=0 && samples[end].t-samples[start].t>=.2-1e-8){
-      const bias=samples.slice(start,end+1).reduce((s,x)=>s+x.vertical,0)/(end-start+1)
-      stops.push({start,end,bias})
+      const rest=samples.slice(start,end+1)
+      const bias=rest.reduce((s,x)=>s+x.vertical,0)/rest.length
+      stops.push({start,end,bias,accelNoise:restNoise(rest,x=>x.vertical)})
     }
     start=-1
   }
@@ -19,8 +80,8 @@ export function verticalMotion(tape,bounds){
     const t=tape.time(i)
     if(bounds && (t<bounds[0] || t>bounds[1]))continue
     const {speed,norm,vertical}=tape.get(i)
-    if(samples.length && t-samples.at(-1).t>.02000001)return {error:'IMU の記録に20 msを超える欠測があります'}
-    if(speed<2.3 && Math.abs(norm-1)<.035 && Math.abs(vertical)<.035){
+    if(samples.length && (t<=samples.at(-1).t || t-samples.at(-1).t>.02000001))return {error:'IMU の記録に20 msを超える欠測があります'}
+    if(speed<1 && Math.abs(norm-1)<.035 && Math.abs(vertical)<.035){
       if(start<0)start=samples.length
     }else endStop()
     samples.push({t,vertical})
@@ -30,19 +91,21 @@ export function verticalMotion(tape,bounds){
   if(count<2 || stops[0].start!==0 || stops.at(-1).end!==samples.length-1)
     return {count,error:'開始時と終了時に各0.2秒以上静止してください。角速度と加速度の零点も確認してください'}
   const z=new Float64Array(samples.length)
-  let maxGap=0,maxBias=0
+  let maxGap=0,maxBias=0,maxSigma=0
   for(let k=1;k<count;k++){
     const a=stops[k-1],b=stops[k]
     const t0=samples[a.end].t,dt=samples[b.start].t-t0
     maxGap=Math.max(maxGap,dt)
-    if(dt>1.5)return {count,maxGap,error:'静止間隔が長すぎます。1.5秒以内に次の姿勢で静止してください'}
+    maxSigma=Math.max(maxSigma,motionNoise(dt,a,b,vibration(samples,a.end,b.start)))
+    const error=motionWarning(maxSigma)
+    if(error)return {count,maxGap,maxBias,maxSigma,error}
     const acceleration=i=>samples[i].vertical-a.bias-(b.bias-a.bias)*(samples[i].t-t0)/dt
     const dv=i=>(acceleration(i-1)+acceleration(i))*.5
     let integral=0
     for(let i=a.end+1;i<=b.start;i++)integral+=dv(i)*(samples[i].t-samples[i-1].t)
     const bias=integral/dt
     maxBias=Math.max(maxBias,Math.abs(bias))
-    if(maxBias>.02)return {count,maxGap,maxBias,error:'静止間の速度補正が過大です。IMU の零点と静止状態を確認してください'}
+    if(maxBias>.02)return {count,maxGap,maxBias,maxSigma,error:'静止間の速度補正が過大です。IMU の零点と静止状態を確認してください'}
     let velocity=0
     for(let i=a.end+1;i<=b.start;i++){
       const h=samples[i].t-samples[i-1].t,next=velocity+(dv(i)-bias)*9806.65*h
@@ -61,7 +124,7 @@ export function verticalMotion(tape,bounds){
     const f=Math.min(1,Math.max(0,(t-samples[lo].t)/(samples[hi].t-samples[lo].t)))
     return z[lo]+(z[hi]-z[lo])*f
   }
-  return {count,maxGap,maxBias,end:z.at(-1),at}
+  return {count,maxGap,maxBias,maxSigma,end:z.at(-1),at}
 }
 
 // The browser and the offline comparison must select the same raw readings,
@@ -162,8 +225,17 @@ export function guideStep(previous,t,gravity,nominal,speed,norm,hasRange,plan){
     if(tilt>center && (along<=0 || cross>maxCross))return show('direction','向きを変えてください')
     if(tilt<min)return tilt>center?show('more','もう少し傾けてください'):show('move',direction+' 側を上げてください')
   }
-  if(speed<10 && Math.abs(norm-1)<(plan?.handheld ? .065 : .05)){
-    state.since=previous?.key===key && t>=previous.t && t-previous.t<.3?previous.since??t:t
+  if(speed<(plan?.handheld?3:10) && Math.abs(norm-1)<(plan?.handheld ? .065 : .05)){
+    const continuous=previous?.key===key && t>=previous.t && t-previous.t<.3
+    state.since=continuous?previous.since??t:t
+    // A slow crossing of the target must not count as a stationary reading.
+    if(plan?.handheld && step){
+      state.anchor=continuous && previous.since!==undefined?previous.anchor??gravity:gravity
+      if(state.anchor.angleTo(gravity)>.5*deg){
+        state.since=t
+        state.anchor=gravity
+      }
+    }
     const hold=plan?.handheld?(step===0 ? 2 : .5):.3
     if(t-state.since>=hold)return {...show('confirmed','静止を確認'),step:step+1,since:undefined}
   }
@@ -253,7 +325,7 @@ export function gyroZero(tape,t){
   if(Math.abs(a.length()-1)>.12 || noise>.012 || drift>.004 || speedNoise>.6)
     return {elapsed,error:'振動を検出しました。机に置いたまま手を離してください'}
   if(dps.length()>20)return {elapsed,error:'静止時の角速度が過大です。IMU の設定を確認してください'}
-  return {elapsed,dps,noise,speedNoise,t}
+  return {elapsed,dps,noise,speedNoise,t,g:a.normalize()}
 }
 
 // Check a complete rest window, including the drift between its two halves.
@@ -271,48 +343,108 @@ export function checkRest(tape,t,zero,duration=zero ? .36 : .65){
   if(Math.abs(norm-1)>.065 || noise>.017 || drift>.008 ||
      rateNoise>2.3 || (zero?zero.distanceTo(dps)>1.8:dps.length()>10))
     return {error:'手ぶれを抑え、そのまま静止してください'}
-  return {g,norm,dps,rateNoise,noise,t}
+  return {g,norm,dps,rateNoise,noise,t,accelNoise:restNoise(data,p=>p.a.dot(g))}
 }
 
-// Estimate one short displacement only. The two measured rest accelerations
-// provide the end biases. The residual mean enforces zero end velocity.
-export function displacement(tape,left,right,bias){
-  const data=imuWindow(tape,left.t-.08,right.t-.24)
-  if(data.length<4 || data.some((p,i)=>i && p.t-data[i-1].t>.02000001))
-    throw Error('傾斜中に IMU の欠測があります')
-  let first,last
-  const count=Math.max(1,Math.round(.025*data.length/(data.at(-1).t-data[0].t)))
-  for(let i=0;i<data.length;i+=count){
-    const block=data.slice(i,i+count)
-    const rate=average(block,'w').divideScalar(deg).distanceTo(bias)
-    const norm=average(block,'a').length()
-    if(rate>4 || norm<Math.min(left.norm,right.norm)-.02 || norm>Math.max(left.norm,right.norm)+.02){
-      first??=i
-      last=i+block.length-1
-    }
+// A stationary IMU can vibrate. Average angular velocity over 200 ms,
+// advancing the window every 50 ms to preserve slow changes in direction.
+function motionBlocks(data,bias,leftNorm,rightNorm){
+  const stride=Math.max(1,Math.round(.05*(data.length-1)/(data.at(-1).t-data[0].t)))
+  const blocks=[]
+  for(let i=0;i<data.length;i+=stride){
+    const window=data.slice(Math.max(0,i-2*stride),i+2*stride)
+    const rate=average(window,'w').divideScalar(deg).distanceTo(bias)
+    const norm=average(window,'a').length()
+    const moving=rate>.55 || norm<Math.min(leftNorm,rightNorm)-.012 || norm>Math.max(leftNorm,rightNorm)+.012
+    if(moving)blocks.push(i)
   }
-  if(first===undefined)throw Error('静止点間の回転を検出できません')
-  const from=Math.max(0,first-4*count),to=Math.min(data.length-1,last+4*count)
+  return blocks
+}
+
+export function intermediateRest(tape,t,bias){
+  const stop=checkRest(tape,t,bias,1)
+  if(stop.error)return false
+  const data=imuWindow(tape,t-1,t)
+  return !motionBlocks(data,bias,stop.norm,stop.norm).length
+}
+
+// A sustained pause supplies an extra ZUPT, never an extra laser point.
+// Pad both ends to include gradual starts and stops but exclude long waits.
+function motionIntervals(tape,data,left,right,bias){
+  const active=motionBlocks(data,bias,left.norm,right.norm)
+  if(!active.length)throw Error('静止点間の回転を検出できません')
+  const intervals=[]
+  let first=active[0],last=first,start=left
+  function finish(end){
+    // Extend by 15% per end for slow tails, accounting for the 100 ms
+    // already covered by the averaging window. Keep adjacent moves disjoint.
+    const pad=Math.min(.35,Math.max(.02,.15*(data[last].t-data[first].t)-.10))
+    let from=first,to=last
+    while(from>0 && data[first].t-data[from].t<pad)from--
+    while(to<data.length-1 && data[to].t-data[last].t<pad)to++
+    intervals.push({from,to,start,end})
+    start=end
+  }
+  for(const i of active){
+    if(data[i].t-data[last].t>=.75){
+      const middle=(data[i].t+data[last].t)/2
+      const stop=checkRest(tape,middle+.18,bias)
+      if(!stop.error && stop.dps.distanceTo(bias)<=.55){
+        finish(stop)
+        first=i
+      }
+    }
+    last=i
+  }
+  finish(right)
+  return intervals
+}
+
+function integrateMove(data,{from,to,start,end},bias){
   const t0=data[from].t,T=data[to].t-t0
-  if(!(T>0 && T<=1.5))throw Error('1回の移動が1.5秒を超えました。途中で止まらず次の目標へ移動してください')
-  const g=left.g.clone(),w0=bias.clone().multiplyScalar(deg)
-  let velocity=0,z=0,acc=data[from].a.dot(g)-left.norm
+  const g=start.g.clone(),w0=bias.clone().multiplyScalar(deg)
+  const tilt=end.g.clone().sub(start.g),span=tilt.lengthSq(),origin=start.g.dot(tilt)
+  // For a slow, nonuniform tilt interpolate the measured gravity magnitude
+  // by orientation. Use time when the two directions are nearly identical.
+  let velocity=0,z=0,acc=data[from].a.dot(g)-start.norm
   for(let i=from+1;i<=to;i++){
     const p=data[i],q=data[i-1],dt=p.t-q.t
     const w=p.w.clone().add(q.w).multiplyScalar(.5).sub(w0)
     const angle=w.length()*dt
     if(angle>0)g.applyAxisAngle(w.normalize(),-angle)
-    const next=p.a.dot(g)-left.norm-(right.norm-left.norm)*(p.t-t0)/T
+    const f=span>(3*deg)**2?Math.max(0,Math.min(1,(g.dot(tilt)-origin)/span)):(p.t-t0)/T
+    const next=p.a.dot(g)-start.norm-(end.norm-start.norm)*f
+    p.vertical=next
     const v=velocity+.5*(acc+next)*dt
     z+=.5*(velocity+v)*dt
     velocity=v
     acc=next
   }
-  const gap=g.angleTo(right.g)/deg
+  const gap=g.angleTo(end.g)/deg
   const correction=Math.abs(velocity/T)
-  if(gap>3 || correction>.02)
+  if(!(gap<=3 && correction<=.02))
     throw Error('静止点間の回転差 '+gap.toFixed(1)+'°、加速度補正 '+correction.toFixed(3)+' g。各目標で静止してください')
-  return {dz:9806.65*(z-.5*velocity*T),T,gap,correction}
+  return {dz:9806.65*(z-.5*velocity*T),T,gap,correction,sigma:motionNoise(T,start,end,vibration(data,from,to))}
+}
+
+export function displacement(tape,left,right,bias){
+  const data=imuWindow(tape,left.t-.08,right.t-.24)
+  if(data.length<4 || data[0].t>left.t || data.at(-1).t<right.t-.261 ||
+     data.some((p,i)=>i && (p.t<=data[i-1].t || p.t-data[i-1].t>.02000001)))
+    throw Error('傾斜中に IMU の欠測があります')
+  const parts=motionIntervals(tape,data,left,right,bias)
+  let dz=0,T=0,gap=0,correction=0,sigma=0
+  for(const part of parts){
+    const move=integrateMove(data,part,bias)
+    dz+=move.dz
+    T=Math.max(T,move.T)
+    gap=Math.max(gap,move.gap)
+    correction=Math.max(correction,move.correction)
+    sigma=Math.hypot(sigma,move.sigma)
+  }
+  const warning=motionWarning(sigma)
+  if(warning)throw Error(warning)
+  return {dz,T,gap,correction,sigma,pauses:parts.length-1}
 }
 
 // Keep a fresh center for a repeated arm without overwriting the endpoint
@@ -321,7 +453,27 @@ export class HandStops {
   holds=[]
   starts=[]
   retry=null
+  // Give the operator time to stop before the noise budget is exhausted.
+  // Acquisition and replay derive ZUPTs independently from the raw IMU trace.
+  suggestPause(t,hand,settled){
+    if(!this.last || !hand)return false
+    if(this.movingSince===undefined){
+      if(hand.speed<.7 || this.origin.angleTo(hand.g)<.5*deg)return false
+      this.movingSince=t
+    }
+    const elapsed=t-this.movingSince
+    if(elapsed<1)return false
+    if(settled()){
+      this.movingSince=undefined
+      this.origin=hand.g
+      return false
+    }
+    // Allow roughly 400 ms for the user to respond and come to rest.
+    return motionNoise(elapsed+.4,this.last,this.last)>=3
+  }
   add(step,stop,check){
+    this.last=undefined
+    this.movingSince=undefined
     const position=step%17,pass=Math.floor(step/17)
     if(position && this.retry!==step){
       const direction=Math.floor((position-1)/4)
@@ -335,6 +487,8 @@ export class HandStops {
         return {step:center,kind:'repeat',instruction:e.message}
       }
     }
+    this.last=stop
+    this.origin=stop.g
     if(position%4===0 && position<16)this.starts[4*pass+position/4]=stop
     if(this.retry!==step)this.holds.push(stop)
     this.retry=null
@@ -374,7 +528,7 @@ export function handSweep(tape,attempts,floor,delayMs){
   }
   const bias=zero??new V(...['x','y','z'].map(k=>middle(holds.map(h=>h.dps[k]))))
   const rows=[]
-  let maxGap=0,maxBias=0,maxAngle=0,maxMove=0,dz=0,missing=0
+  let maxGap=0,maxBias=0,maxAngle=0,maxMove=0,maxSigma=0,pauses=0,dz=0,missing=0
   for(const [i,h] of holds.entries()){
     const step=i%17,pass=Number(i>=17)
     if(step===0 || step%4===1)dz=0
@@ -388,6 +542,8 @@ export function handSweep(tape,attempts,floor,delayMs){
       const move=displacement(tape,left,h,bias)
       dz+=move.dz
       maxGap=Math.max(maxGap,move.T)
+      maxSigma=Math.max(maxSigma,move.sigma)
+      pauses+=move.pauses
       maxAngle=Math.max(maxAngle,move.gap)
       maxBias=Math.max(maxBias,move.correction)
       maxMove=Math.max(maxMove,Math.abs(dz))
@@ -400,5 +556,5 @@ export function handSweep(tape,attempts,floor,delayMs){
   }
   const hand=handRest?{dps:handRest.dps.toArray(),delta:handRest.dps.distanceTo(zero),
     noise:handRest.noise,rateNoise:handRest.rateNoise}:undefined
-  return {rows,stats:{count:holds.length,missing,bias:bias.toArray(),hand,maxGap,maxBias,maxAngle,maxMove}}
+  return {rows,stats:{count:holds.length,missing,bias:bias.toArray(),hand,maxGap,maxBias,maxAngle,maxMove,maxSigma,pauses}}
 }

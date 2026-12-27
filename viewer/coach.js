@@ -31,7 +31,7 @@ export function setupCoach(api){
     ready(0)
   }
   let stages=[],index=0,phase='ready',progress,splitUs,session,group,warning='',source
-  let coverage,cursor,repeat,started,zero,zeroUs,lifted,stops
+  let coverage,cursor,repeat,started,zero,zeroUs,deskGravity,lifted,stops
   const visible=()=>dialog.open
   const running=()=>visible() && phase==='scan'
   function message(title,how,style=''){
@@ -269,12 +269,13 @@ export function setupCoach(api){
       $('wizProgress').value=17*Math.min(2,measured.elapsed)
       if(measured.error)return message('そのまま手を離してください',measured.error)
       zero=measured.dps
+      deskGravity=measured.g
       zeroUs=us(sample.t)
       $('wizProgress').value=0
       $('pace').textContent='ジャイロ零点 '+zero.toArray().map(x=>x.toFixed(2)).join(' / ')+' °/s'
     }
     if(running() && plan.handheld && zero && !lifted){
-      lifted=api.demo() || !!hand && us(sample.t)>zeroUs && (speed>6 || Math.abs(hand.norm-1)>.07)
+      lifted=api.demo() || !!hand && us(sample.t)>zeroUs && (speed>6 || Math.abs(hand.norm-1)>.07 || hand.g.angleTo(deskGravity)>3*rad)
       if(!lifted)return message('約 '+names[index]+' まで持ち上げてください',
         '零点を測定しました。両手で持ち上げ、少し傾けてから真下に向けてください。'+
         (square?'照射点を中央に、IMU の '+x+'・'+y+' 軸を各辺に合わせます。':'足や配線を照射範囲から外してください。'),'good')
@@ -288,7 +289,7 @@ export function setupCoach(api){
     }
     if(phase==='ready' && plan.handheld)return message('約 '+names[index]+' で保持してください',
       '両肘を体に寄せて真下に向けます。'+(square?'照射点を中央に、IMU の '+x+'・'+y+' 軸を各辺に合わせます。':'足や配線を照射範囲から外します。')+
-      '四方向へ傾け、途中と端で静止します。持ち替えずに 2 周してください。')
+      '四方向へゆっくり傾けます。途中で止めても構いません。持ち替えずに 2 周してください。')
     if(phase==='ready')return message('約 '+names[index]+' に固定してください',
       (index?'前の高さの記録を保持しました。':'水平な床の上で三脚の支点を固定します。')+(plan.square?'真下の照射点を中央に、IMU の '+x+'・'+y+' 軸を各辺に合わせてください。対角方向に約 '+angle.toFixed(1)+'° 傾けます。破線は端から 5 cm です。':'足や配線を照射範囲から外し、真下に向けて開始してください。高さの入力は不要です。'))
     const batch=api.samples(cursor,plan.handheld)
@@ -324,8 +325,12 @@ export function setupCoach(api){
       '真下 → 中間 → 端 → 中間 → 真下　'+Math.floor(Math.max(0,stops.holds.length-1-(stops.holds.length>perPass?1:0))/4)+' / 8 方向':
       '途中の測距　'+counts+'　同期 '+coverage.total+' 点'
     const how='青い点を緑の円に合わせてください。'+(stage%2?'IMU の '+direction+' 側を上げます。':'基準軸を鉛直下向きに戻します。')
-    if(progress.kind==='fast')return message('もっとゆっくり動かしてください','一度止めてから、毎秒 30° 程度で動かしてください。','warn')
+    if(progress.kind==='fast')return message('もっとゆっくり動かしてください',plan.handheld?
+      '一度静止し、青い点を少しずつ緑の円へ動かしてください。':'一度止めてから、毎秒 30° 程度で動かしてください。','warn')
     if(progress.kind==='edge')return message('中央に戻してください','照射点が水平面から外れる可能性があります。基準軸と設置高を確認してください。','warn')
+    if(plan.handheld && position && !repeat && ['move','more','back'].includes(progress.kind) &&
+       stops.suggestPause(sample.t,hand,()=>api.settled(sample.t,zero)))
+      return message('ここで一度、静止してください','高さの変化を補正します。約 1 秒間、今の角度を保ち、次の指示を待ってください。','good')
     if(progress.kind==='back')return message('中間まで戻してください','同じ方向で青い点を緑の円まで戻し、静止してください。')
     if(progress.kind==='over')return message('傾けすぎです','ゆっくり角度を戻してください。'+how,'warn')
     if(plan.handheld && repeat)return message('真下に戻して再測定してください',repeat+'。直前の方向だけを再測定します。','warn')
@@ -336,7 +341,7 @@ export function setupCoach(api){
     if(progress.kind==='hold' || progress.kind==='confirmed')return message('そのまま静止してください',(plan.handheld?'0.5':'0.3')+' 秒間の静止を確認すると、次の指示に進みます。','good')
     if(repeat)return message('もう一度、同じ方向へ',repeat+' '+how,'warn')
     const targetName=returning?'戻りの中間':mid?'中間':stage%2?'端':'中央'
-    message(progress.instruction,(plan.handheld?targetName+'で静止します。':'')+how,['direction','sparse'].includes(progress.kind)?'warn':'')
+    message(progress.instruction,(plan.handheld?targetName+'で静止します。途中で止めても構いません。':'')+how,['direction','sparse'].includes(progress.kind)?'warn':'')
   }
   return {render,running,plan:()=>plans[index],step:()=>progress?.step??0}
 }

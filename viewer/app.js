@@ -1,6 +1,6 @@
 import {setupCoach} from './coach.js'
 import {floorMessage,decisionCsv} from './floor.js'
-import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan,handReading,checkRest,restRanges,handSweep,gyroZero,displacement} from './sweep.js'
+import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan,handReading,checkRest,intermediateRest,restRanges,handSweep,gyroZero,displacement} from './sweep.js'
 import * as T from './three.js'
 import {setupRiver,download} from './river.js'
 import {viewerCommit,viewerDate,reportCsv,readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
@@ -345,7 +345,7 @@ function currentSweep(floor=replay()?records.settings?.floor:null){
   if(handheld && !guidedHand && staged.length)throw Error('手持ち補正には保持中の走査を解除してください')
   if(handheld && !inertial())throw Error('手持ちの変位補正には6軸融合を選択してください')
   const motion=handheld && !guidedHand?verticalMotion(scanHistory,bounds):null
-  let gyroBias,motionInfo=motion?'静止区間 '+(motion.count??0)+'　最大移動時間 '+fmt(motion.maxGap)+' s　終了時の鉛直変位 '+fmt(motion.end)+' mm\n':''
+  let gyroBias,motionInfo=motion?'静止区間 '+(motion.count??0)+'　最大移動時間 '+fmt(motion.maxGap)+' s　変位の推定雑音（最大） '+fmt(motion.maxSigma)+' mm　終了時の鉛直変位 '+fmt(motion.end)+' mm\n':''
   if(motion?.error){
     $('diagnostics').textContent=motionInfo
     throw Error(motion.error)
@@ -360,7 +360,7 @@ function currentSweep(floor=replay()?records.settings?.floor:null){
       const {rows,stats}=handSweep(scanHistory,s.attempts,floor,cfg.delayMs)
       gyroBias=stats.bias
       motionInfo=floor.stage+'段目　静止 '+stats.count+' 回　測距不足 '+stats.missing+' 回　ジャイロ零点 ('+
-        gyroBias.map(v=>v.toFixed(2)).join(', ')+') °/s\n最大移動時間 '+stats.maxGap.toFixed(2)+' s　方向内の最大変位 '+
+        gyroBias.map(v=>v.toFixed(2)).join(', ')+') °/s\n途中の静止 '+stats.pauses+' 回　変位の推定雑音（最大） '+fmt(stats.maxSigma)+' mm\n最長の連続移動 '+stats.maxGap.toFixed(2)+' s　方向内の最大変位 '+
         fmt(stats.maxMove)+' mm　最大姿勢差 '+stats.maxAngle.toFixed(2)+'°　最大加速度補正 '+stats.maxBias.toFixed(4)+' g\n'
       if(stats.hand)motionInfo+='手持ち静止 2 秒　零点との差 '+stats.hand.delta.toFixed(2)+'°/s　角速度の変動 '+
         stats.hand.rateNoise.toFixed(2)+'°/s　加速度の変動 '+stats.hand.noise.toFixed(4)+' g\n'
@@ -747,6 +747,7 @@ const coach=setupCoach({
   },
   zero:t=>gyroZero(scanHistory,t),
   hand:(t,zero)=>handReading(scanHistory,t,zero),
+  settled:(t,zero)=>intermediateRest(scanHistory,t,zero),
   motion:(left,right,zero)=>displacement(scanHistory,left,right,zero),
   rest(t,zero,first){
     if(first){

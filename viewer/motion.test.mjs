@@ -160,9 +160,26 @@ const gap=new PoseTape()
 gap.push(moves.get(0))
 gap.push(moves.get(100))
 assert.match(verticalMotion(gap).error,/欠測/)
-const slow=new PoseTape()
-for(let i=0;i<=2500;i++)slow.push({...moves.get(i),speed:i>210 && i<2290?10:0})
-assert.match(verticalMotion(slow).error,/静止間隔/)
+// A steady rotation can take several seconds. A pause is necessary only
+// when the observed noise would overwhelm the displacement estimate.
+function slowScan(noise){
+  const tape=new PoseTape()
+  for(let i=0;i<=1000;i++){
+    const t=i/200,moving=t>.5 && t<4.5,x=t-.5
+    const speed=moving?2:0,angle=2*rad*Math.min(4,Math.max(0,x))
+    const vertical=(moving?25*2*Math.PI/16*Math.sin(2*Math.PI*x/4)/9806.65:0)+noise*Math.sin(2*Math.PI*12.5*t)
+    tape.push({t,speed,norm:1+vertical,vertical,q:new Q().setFromAxisAngle(new V(0,1,0),angle),p:new V()})
+  }
+  return verticalMotion(tape)
+}
+const slow=slowScan(0)
+assert.equal(slow.error,undefined)
+assert.equal(slow.count,2)
+near(slow.maxGap,4,.01)
+near(slow.end,25,.1)
+const noisy=slowScan(.006)
+assert.match(noisy.error,/推定雑音/)
+assert.ok(noisy.maxSigma>8)
 const blocked=synced.map((p,i)=>i%2?p:{...p,raw:p.raw*.5})
 assert.ok(outcome(blocked).issues.length)
 const stalled=outcome(Array(120).fill(synced[0]))

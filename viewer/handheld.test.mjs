@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {Vector3 as V} from './three.js'
 import {Pose,PoseTape,solveFloor,rad} from './model.js'
-import {checkRest,handReading,guideTarget,guideStep,sweepPlan,handSweep,gyroZero,HandStops} from './sweep.js'
+import {checkRest,handReading,displacement,intermediateRest,guideTarget,guideStep,sweepPlan,handSweep,gyroZero,HandStops} from './sweep.js'
 import {defaultCalibration,validateSettings,validateCalibration} from './records.js'
 
 const axis=new V(0,0,-1),beam=new V(.025,-.018,-1).normalize()
@@ -12,7 +12,7 @@ const group='01234567-89ab-4cde-abcd-0123456789ab'
 const plans=sweepPlan(true,200,1000)
 const mean=x=>x.reduce((a,b)=>a+b,0)/x.length
 
-function capture(level,hz=200,seed=0,desk=false){
+function capture(level,hz=200,seed=0,desk=false,seconds=.78){
   const plan={...plans[level],handheld:true}
   const tape=new PoseTape(),pose=new Pose(),attempts=[],holdsUs=[],truth=[]
   const noise=()=>2*(seed=seed*16807%2147483647)/2147483647-1
@@ -33,7 +33,7 @@ function capture(level,hz=200,seed=0,desk=false){
     const [x,y]=prev && target.stage%2===0?guideTarget(i-1,axis,plan).xy:target.xy,end=target.stage%2?target.angle:0
     const direction=new V(y,-x,0)
     const move=end!==prev
-    const travel=move?Math.round(.78*hz):0,hold=Math.round((i===0?2.25:.75)*hz)
+    const travel=move?Math.round(seconds*hz):0,hold=Math.round((i===0?2.25:.75)*hz)
     const delta=move?7*Math.sin(1.61*i)+4*Math.sin(.36*i):0
     for(let j=1;j<=travel+hold;j++){
       const f=j<=travel?j/travel:1
@@ -118,6 +118,7 @@ const desk=[capture(0,200,19,true),capture(1,200,19,true)]
 const verified=desk.map(s=>input(s))
 const zero=gyroZero(desk[0].tape,desk[0].floor.zeroUs/1e6)
 assert.ok(zero.dps.distanceTo(bias)<.02)
+assert.ok(zero.g.angleTo(new V(.6,.8,0))<.01*rad)
 assert.ok(verified.every(v=>v.stats.hand.delta<.1))
 assert.ok(fit(verified).sensors[0].axis.angleTo(beam)<.25*rad)
 assert.ok(gyroZero(desk[0].tape,1.8).error)
@@ -153,3 +154,72 @@ for(const bad of [1,4,5,11,16,18,28,33]){
   assert.throws(()=>validateSettings({...meta,floor:{...floor,startsUs:[0]}}),/開始時刻/)
 }
 console.log('Desk, handheld rest, per-direction retry and gyro profile passed')
+
+// A four-second move to the shallowest target (about 8° at 1 m).
+// Integrate a known 10 mm rise and, optionally, stop halfway and resume.
+function slowMove({wait=0,pause=0,shake=0,phase=0,skip=false,rate=1,vibration=0}={}){
+  const tape=new PoseTape(),pose=new Pose(),hz=200
+  const end=wait+4+pause+.6
+  for(let i=-hz;i<=Math.round(end*hz);i++){
+    const t=i/hz,second=pause && t>wait+2
+    if(skip && t>wait+1 && t<wait+1.05)continue
+    const duration=pause?2:4
+    const f=Math.max(0,Math.min(1,(t-wait-(second?2+pause:0))/duration))
+    const s=Math.sin(2*Math.PI*f)
+    const angle=rad*((second?4:0)+2*duration*(f-s/(2*Math.PI)))
+    const dz2=2.5*2*Math.PI*s/duration
+    const g=new V(Math.sin(angle),0,Math.cos(angle))
+    const tremor=t>wait && t<wait+4?vibration*Math.sin(2*Math.PI*8*t):0
+    const a=g.multiplyScalar(1+dz2/9806.65+shake*Math.sin(2*Math.PI*12.5*t+phase)+tremor)
+    const w=bias.clone()
+    w.y-=rate*2*(1-Math.cos(2*Math.PI*f))
+    w.z+=.7*Math.sin(2*Math.PI*8*t)
+    pose.update(t,a,w.multiplyScalar(rad),true,false)
+    tape.push(pose.history.at(-1))
+  }
+  const left=checkRest(tape,0,bias),right=checkRest(tape,end,bias)
+  const measure=()=>displacement(tape,left,right,bias)
+  return {tape,left,measure}
+}
+const continuous=slowMove().measure()
+assert.ok(continuous.T>3 && Math.abs(continuous.dz-10)<1)
+assert.equal(continuous.pauses,0)
+const delayed=slowMove({wait:6}).measure()
+assert.ok(delayed.T<4.5 && Math.abs(delayed.dz-10)<1)
+assert.equal(delayed.pauses,0)
+assert.throws(()=>slowMove({skip:true}).measure(),/欠測/)
+assert.throws(()=>slowMove({rate:2}).measure(),/回転差/)
+assert.throws(()=>slowMove({vibration:.01}).measure(),/推定雑音/)
+for(const phase of [0,Math.PI/2]){
+  const noisy=slowMove({shake:.003,phase})
+  assert.throws(noisy.measure,/推定雑音/)
+  const segmented=slowMove({pause:1,shake:.003,phase})
+  const move=segmented.measure()
+  assert.equal(move.pauses,1)
+  assert.ok(move.T<2.5 && move.sigma<8 && Math.abs(move.dz-10)<2)
+  const guide=new HandStops()
+  guide.add(0,segmented.left)
+  const suggest=t=>guide.suggestPause(t,handReading(segmented.tape,t,bias),()=>intermediateRest(segmented.tape,t,bias))
+  assert.equal(suggest(0),false)
+  const prompts=Array.from({length:54},(_,i)=>suggest((i+1)/20))
+  assert.ok(!prompts.slice(0,20).some(Boolean))
+  assert.ok(prompts.some(Boolean))
+  assert.equal(suggest(3),false)
+  assert.equal(suggest(3.1),false)
+  assert.equal(guide.holds.length,1)
+}
+
+// Drifting through the target at 1.5°/s cannot confirm a stationary reading.
+const slowPlan={...plans[1],handheld:true}
+const goal=guideTarget(1,axis,slowPlan)
+const reading=a=>new V(...goal.xy.map(v=>v*Math.sin(a*rad)),Math.cos(a*rad))
+let guide={...guideStep(undefined,0,reading(0),axis,0,1,true,slowPlan),step:1,since:undefined}
+for(let i=1;i<=10;i++)guide=guideStep(guide,i/10,reading(goal.angle-1.5+.15*i),axis,1.5,1,true,slowPlan)
+assert.equal(guide.step,1)
+for(let i=11;i<=17 && guide.step===1;i++)guide=guideStep(guide,i/10,reading(goal.angle),axis,0,1,true,slowPlan)
+assert.equal(guide.step,2)
+
+const leisurely=plans.map((_,i)=>input(capture(i,200,0,true,4)))
+assert.ok(leisurely.every(({rows,stats})=>rows.length===34 && stats.maxGap>3))
+assert.ok(fit(leisurely).sensors[0].axis.angleTo(beam)<.25*rad)
+console.log('Slow tilts, pause guidance, rest detection, noise and missing IMU checks passed')
