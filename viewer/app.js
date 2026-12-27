@@ -1,6 +1,6 @@
 import {setupCoach} from './coach.js'
 import {floorMessage,decisionCsv} from './floor.js'
-import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan} from './sweep.js'
+import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan,handReading,checkRest,restRanges,handSweep,gyroZero,displacement} from './sweep.js'
 import * as T from './three.js'
 import {setupRiver,download} from './river.js'
 import {readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
@@ -130,7 +130,18 @@ const river=setupRiver(()=>dirty=true,i=>{
     (replay() || !paused && performance.now()-sample.received<500 && performance.now()-lastImu<500)
 })
 let records=[]
-let profileKey='usb-live.calibration.v1'
+let profileKey
+function selectProfileKey(){
+  profileKey='usb-live.calibration.v1'+(num('imu')===6?'.icm45688p':'')+
+    (demo() || mock || replay() && records.isDemo?'.demo':'')
+  if(staged.length && staged[0].profileKey!==profileKey)discardStages()
+}
+function currentCalibration(c){
+  const profile=validateCalibration(c)
+  if(profile.imuId!==undefined && profile.imuId!==num('imu'))
+    throw Error('校正値の IMU と選択した IMU が一致しません')
+  return profile
+}
 let scanning=false,paused=false,profile,calibration,initialQ,scanHistory,liveSettings,observationStart,observationEnd
 const imuMount=new T.Vector3()
 const sessions=[]
@@ -169,8 +180,8 @@ function decisionReport(fit,saved=false){
 function activate(c,label){
   decisionReport()
   $('diagnostics').textContent=''
-  profile=validateCalibration(c)
-  calibration={rotation:new T.Quaternion().fromArray(profile.rotation),
+  profile=currentCalibration(c)
+  calibration={gyroBias:new T.Vector3().fromArray(profile.gyroBias??[0,0,0]).multiplyScalar(rad),rotation:new T.Quaternion().fromArray(profile.rotation),
     axes:profile.sensors.map(s=>new T.Vector3().fromArray(s.axis))}
   imuMount.fromArray(profile.imu)
   bank={}
@@ -185,10 +196,11 @@ function activate(c,label){
 }
 function stored(){
   const raw=localStorage.getItem(profileKey)
-  return raw?validateCalibration(JSON.parse(raw)):defaultCalibration()
+  return raw?currentCalibration(JSON.parse(raw)):defaultCalibration()
 }
 function commitProfile(c){
-  const candidate=validateCalibration(c)
+  const candidate=currentCalibration(c)
+  candidate.imuId=num('imu')
   localStorage.setItem(profileKey,JSON.stringify(candidate))
   try{applyCommitted(candidate)}
   catch(e){
@@ -196,9 +208,11 @@ function commitProfile(c){
   }
 }
 function applyCommitted(candidate){
+  const newBias=JSON.stringify(candidate.gyroBias)!==JSON.stringify(profile.gyroBias)
   activate(candidate,'保存済み')
   scanning=false
   if(replay())recalculate()
+  else if(newBias){reset();rotateCapture()}
   else{
     for(const s of sensors){
       const old=s.attempts
@@ -232,7 +246,7 @@ $('jsonFile').onchange=async()=>{
   const file=$('jsonFile').files[0]
   if(!file)return
   try{
-    const c=validateCalibration(JSON.parse(await file.text()))
+    const c=currentCalibration(JSON.parse(await file.text()))
     if(confirm('この JSON を新しい校正値として保存し、使用しますか？')){
       commitProfile(c)
       $('levelState').textContent='JSON を保存しました'
@@ -254,7 +268,7 @@ function draftNumber(id){
 }
 function floorDetails(fit,handheld){
   const lines=[],vec=v=>v.toArray().map(x=>x.toFixed(4)).join(', ')
-  const reference=handheld?'開始時の IMU 高':'支点高'
+  const reference=fit.arcHeights?'方向別 IMU 初期高の中央値':handheld?'開始時の IMU 高':'支点高'
   if(fit.height!==undefined){
     lines.push(reference+' '+fit.heights.map(fmt).join(' / ')+' mm　条件数 '+(fit.condition===Infinity?'∞':fmt(fit.condition)))
     lines.push('反復 '+fit.iterations+' 回　目的関数 '+fmt(fit.objective)+' mm²')
@@ -268,6 +282,7 @@ function floorDetails(fit,handheld){
       'RMS / MAE / P95　'+[r.rms,r.mae,r.p95].map(fmt).join(' / ')+' mm',
       '測距軸 ('+vec(r.axis)+')',
       'XYZ ('+r.mount.toArray().map(fmt).join(', ')+') mm　加算補正 '+fmt(r.offset)+' mm')
+    if(Number.isFinite(r.angularScatter))lines.push('測距軸のばらつき（一次近似） '+r.angularScatter.toFixed(3)+'°')
   })
   fit.additional?.forEach((level,k)=>level.forEach((r,i)=>{
     if(r)lines.push((k+2)+'段目 '+labels[i+1]+'　採用 '+r.n+'/'+r.total+' 点　角度幅 '+fmt(r.span)+'°',
@@ -282,8 +297,11 @@ function floorDetails(fit,handheld){
       })
       if(half.issues.length)lines.push(half.issues.map(floorMessage).join('。'))
     })
+    const valid=fit.halves.every(h=>!h.issues.length)
     fit.difference?.sensors.forEach((d,i)=>{
       if(d)lines.push(labels[i+1]+' 前後半の差　測距軸 '+fmt(d.angle)+'°　実効原点 '+fmt(d.origin)+' mm　補正 '+fmt(d.offset)+' mm')
+      if(d && valid)lines.push('斜距離 12 m での前後半の高度差（参考）　鉛直 '+fmt(d.nadir12)+' mm　傾斜 30° で最大 '+fmt(d.tilted12)+' mm')
+      else if(d)lines.push('前後半の解が採用条件を満たさないため、12 m での比較を保留')
     })
   }
   return lines.join('\n')
@@ -312,16 +330,20 @@ $('handheld').onchange=stageStatus
 function currentSweep(floor=replay()?records.settings?.floor:null){
   if(needsStart && !replay())throw Error('高さを変更して「床の走査を開始」を押してください')
   const candidate=validateCalibration(profile)
-  candidate.imu=['ix','iy','iz'].map(draftNumber)
+  const guidedHand=!!floor?.holdsUs
+  candidate.imu=guidedHand?[0,0,0]:['ix','iy','iz'].map(draftNumber)
   candidate.axis=$('axis').value
   candidate.calibrated=true
+  candidate.imuId=num('imu')
   const effective=$('effective').checked,learn=$('learnAxes').checked
-  const handheld=$('handheld').checked
+  const handheld=guidedHand || $('handheld').checked
+  if(guidedHand && (!$('use1').checked || $('use2').checked || !learn || !effective))
+    throw Error('手持ち案内の記録には TSD20 のみを選択し、測距軸と実効原点の推定を有効にしてください')
   const bounds=replay() && !floor?river.bounds():null
-  if(handheld && staged.length)throw Error('手持ち補正には保持中の走査を解除してください')
+  if(handheld && !guidedHand && staged.length)throw Error('手持ち補正には保持中の走査を解除してください')
   if(handheld && !inertial())throw Error('手持ちの変位補正には6軸融合を選択してください')
-  const motion=handheld?verticalMotion(scanHistory,bounds):null
-  const motionInfo=motion?'静止区間 '+(motion.count??0)+'　最大移動時間 '+fmt(motion.maxGap)+' s　終了時の鉛直変位 '+fmt(motion.end)+' mm\n':''
+  const motion=handheld && !guidedHand?verticalMotion(scanHistory,bounds):null
+  let gyroBias,motionInfo=motion?'静止区間 '+(motion.count??0)+'　最大移動時間 '+fmt(motion.maxGap)+' s　終了時の鉛直変位 '+fmt(motion.end)+' mm\n':''
   if(motion?.error){
     $('diagnostics').textContent=motionInfo
     throw Error(motion.error)
@@ -332,24 +354,34 @@ function currentSweep(floor=replay()?records.settings?.floor:null){
     cfg.delayMs=draftNumber('delay'+s.id)
     cfg.effective=effective
     if(!effective)cfg.mount=['x','y','z'].map(k=>draftNumber(k+s.id))
+    if(guidedHand){
+      const {rows,stats}=handSweep(scanHistory,s.attempts,floor,cfg.delayMs)
+      gyroBias=stats.bias
+      motionInfo=floor.stage+'段目　静止 '+stats.count+' 回　測距不足 '+stats.missing+' 回　ジャイロ零点 ('+
+        gyroBias.map(v=>v.toFixed(2)).join(', ')+') °/s\n最大移動時間 '+stats.maxGap.toFixed(2)+' s　方向内の最大変位 '+
+        fmt(stats.maxMove)+' mm　最大姿勢差 '+stats.maxAngle.toFixed(2)+'°　最大加速度補正 '+stats.maxBias.toFixed(4)+' g\n'
+      if(stats.hand)motionInfo+='手持ち静止 2 秒　零点との差 '+stats.hand.delta.toFixed(2)+'°/s　角速度の変動 '+
+        stats.hand.rateNoise.toFixed(2)+'°/s　加速度の変動 '+stats.hand.noise.toFixed(4)+' g\n'
+      return rows
+    }
     const rows=floorSamples(s.attempts,s.id,cfg.delayMs,scanHistory,pose,bounds,motion,floor)
     if(!rows.length)throw Error(s.name+' の同期済み測距が0点です。接続または校正対象を確認してください')
     return rows
   })
   if(!groups.some(g=>g.length))throw Error('校正対象を選択してください')
   const key=JSON.stringify([profileKey,num('imu'),num('acc'),num('gyro'),inertial(),candidate.axis,candidate.imu,
-    floor?.group,floor?.square,floor?.startMm,floor?.secondMm,effective,learn,candidate.sensors.map((s,i)=>groups[i].length?[s.delayMs,effective?null:s.mount]:null)])
+    guidedHand,floor?.zeroDps,floor?.group,floor?.square,floor?.startMm,floor?.secondMm,effective,learn,candidate.sensors.map((s,i)=>groups[i].length?[s.delayMs,effective?null:s.mount]:null)])
   if(staged.length && staged[0].key!==key)
     throw Error('保持中の走査と IMU・姿勢・校正設定が異なります。設定を戻すか保持を解除してください')
   if(floor && staged.length && floor.stage<=staged.at(-1).floor.stage)
     throw Error('同じ走査を重複して使用できません。次の高さのCSVを開いてください')
-  return {candidate,groups,key,effective,learn,handheld,motionInfo,floor,profileKey}
+  return {candidate,groups,key,effective,learn,handheld,gyroBias,motionInfo,floor,profileKey}
 }
 $('stage').onclick=()=>{
   try{
-    const {groups,key,floor}=currentSweep()
+    const sweep=currentSweep(),{groups}=sweep
     if(groups.some(g=>g.length && g.length<24))throw Error('前後半の比較には各測距器で24点以上必要です')
-    staged.push({groups,key,profileKey,floor})
+    staged.push(sweep)
     needsStart=true
     stageStatus()
     scanning=false
@@ -360,17 +392,23 @@ stageStatus()
 $('level').onclick=()=>calibrate()
 function calibrate(captured){
   decisionReport()
-  let motionInfo='',fit
+  let motionInfo='',fit,usingHand=false
   try{
     $('diagnostics').textContent=''
+    const invalid=captured?.find(s=>s.error)
+    if(invalid)throw Error(invalid.error)
     const sweep=captured?.at(-1)??currentSweep()
     if(captured?.some(s=>s.key!==sweep.key || s.profileKey!==profileKey))throw Error('走査間で IMU または校正設定が異なります。設定を統一してください')
-    const {candidate,groups,effective,learn,handheld}=sweep
-    motionInfo=sweep.motionInfo
+    const {candidate,effective,learn,handheld}=sweep
+    usingHand=handheld
+    const all=captured??[...staged,sweep]
+    motionInfo=all.map(s=>s.motionInfo).join('')
+    $('diagnostics').textContent=motionInfo
+    if(sweep.floor?.holdsUs && all.length<2)throw Error('手持ち校正には高さの異なる2段階以上の記録が必要です。「走査を保持」で次の高さの CSV を追加してください')
     // ZUPT measures motion at the IMU. Express calibration in that frame
     // and convert the returned mount back to the profile's pivot coordinates.
     const reference=handheld?new T.Vector3().fromArray(candidate.imu):new T.Vector3()
-    const [first,...additional]=captured?captured.map(s=>s.groups):[...staged.map(s=>s.groups),groups]
+    const [first,...additional]=all.map(s=>s.groups)
     fit=solveFloor(first,axis(candidate.axis),{effective,learn,additional,decisions:true,
       mounts:candidate.sensors.map(c=>new T.Vector3().fromArray(c.mount).sub(reference))})
     fit.sensors.forEach((r,i)=>{
@@ -383,6 +421,7 @@ function calibrate(captured){
     if(fit.sensors.some(r=>r && Math.hypot(r.offset,effective?r.mount.length():0)>fit.height*.25)
       && !confirm('推定した補正量が高さの25%を超えています。\n'+details+'\nこの値で保存しますか？'))throw Error('保存を取り消しました')
     candidate.rotation=fit.rotation.toArray()
+    if(sweep.floor?.zeroDps)candidate.gyroBias=[...sweep.floor.zeroDps]
     commitProfile(candidate)
     decisionReport(fit,true)
     discardStages()
@@ -392,7 +431,7 @@ function calibrate(captured){
   }catch(e){
     scanning=false
     decisionReport(e.diagnostics??fit)
-    if(e.diagnostics)$('diagnostics').textContent=motionInfo+'未採用の推定値\n'+floorDetails(e.diagnostics,$('handheld').checked)
+    if(e.diagnostics)$('diagnostics').textContent=motionInfo+'未採用の推定値\n'+floorDetails(e.diagnostics,usingHand)
     $('levelState').textContent='校正値を維持　'+e.message
   }
 }
@@ -451,16 +490,15 @@ for(const s of sensors){
 }
 function selectBank(){
   $('levelState').textContent=''
-  profileKey='usb-live.calibration.v1'+(demo() || mock || replay() && records.isDemo?'.demo':'')
-  if(staged.length && staged[0].profileKey!==profileKey)discardStages()
   $('startFloor').hidden=replay()
   $('wizardOpen').hidden=$('coachOpen').hidden=replay()
   if(replay())$('manual').open=true
   $('guided').parentElement.hidden=replay() || demo()
   if(replay() && !liveSettings)liveSettings=settings()
   if(!replay() && liveSettings){restoreSettings(liveSettings);liveSettings=null}
+  if(replay() && records.settings)restoreSettings(records.settings)
+  selectProfileKey()
   if(replay() && records.settings){
-    restoreSettings(records.settings)
     activate(records.settings.calibration,'記録の校正・一時使用')
     const floor=records.settings.floor
     if(floor){
@@ -471,15 +509,16 @@ function selectBank(){
       if(floor.imuMount)for(const [i,k] of ['ix','iy','iz'].entries())$(k).value=floor.imuMount[i]
       updateMounts()
       stageStatus()
-      $('levelState').textContent='校正用 CSV　'+floor.stage+'段目　約 '+floor.targetMm+' mm　記録した2周を使用'
+      $('levelState').textContent=(floor.holdsUs?'手持ち':'固定支点')+'校正用 CSV　'+floor.stage+'段目　約 '+floor.targetMm+' mm　記録した2周を使用'
     }
-  }else{
-    try{
-      const c=stored()
-      activate(c,c.calibrated?'保存値を復元':'初期値')
-    }catch(e){activate(defaultCalibration(),'保存値を読めません・初期値')}
-  }
+  }else restoreProfile()
   reset()
+}
+function restoreProfile(){
+  try{
+    const c=stored()
+    activate(c,c.calibrated?'保存値を復元':'初期値')
+  }catch(e){activate(defaultCalibration(),'保存値を読めません・初期値')}
 }
 const latest=new Map()
 const labels=['','TSD20','MB1240','DPS310','AS5600','MPU-6050','ICM-45688-P']
@@ -496,6 +535,10 @@ for(const id of ['imu','mode','positionMode','acc','gyro','limit']) $(id).onchan
     const [acc,gyro]=sensitivity(num('imu'))
     $('acc').value=$('acc').defaultValue=acc
     $('gyro').value=$('gyro').defaultValue=gyro
+    selectProfileKey()
+    if(replay() && records.settings?.imu===num('imu'))activate(records.settings.calibration,'記録の校正・一時使用')
+    else restoreProfile()
+    $('levelState').textContent=labels[num('imu')]+' の校正設定を使用'
   }
   if(id==='limit'){
     if(!$(id).validity.valid || !$(id).value)$(id).value=$(id).defaultValue
@@ -519,11 +562,11 @@ function ingest({t,id,status,values}){
     if(status!==0)return
     const a=new T.Vector3().fromArray(values).divideScalar(num('acc'))
     const w=new T.Vector3().fromArray(values,3).multiplyScalar(rad/num('gyro'))
-    pose.update(t,a,w,inertial(),translate())
+    pose.update(t,a,w.clone().sub(calibration.gyroBias),inertial(),translate())
     if(pose.time===t){
       lastImu=performance.now()
       initialQ??=pose.q.clone()
-      scanHistory.push(pose.history.at(-1))
+      scanHistory.push(pose.history.at(-1),w)
     }
     for(const s of sensors)while(s.pending.length && s.pending[0].t<=pose.time)matchRange(s,s.pending.shift())
     return
@@ -698,11 +741,29 @@ const coach=setupCoach({
     return {sample,raw,connected:available,status:paused?'計測停止中。画面を閉じて「計測開始」を押してください':$('status').textContent,
       imu:labels[num('imu')],mock,disconnected:!demo() && socket?.readyState===3}
   },
-  start(){
+  zero:t=>gyroZero(scanHistory,t),
+  hand:(t,zero)=>handReading(scanHistory,t,zero),
+  motion:(left,right,zero)=>displacement(scanHistory,left,right,zero),
+  rest(t,zero,first){
+    if(first){
+      const initial=checkRest(scanHistory,t,zero,2)
+      if(initial.error)return initial
+    }
+    const stop=checkRest(scanHistory,t,zero)
+    if(stop.error)return stop
+    const ranges=restRanges(sensors[0].attempts,t,draftNumber('delay1')).map(p=>p.raw).sort((a,b)=>a-b)
+    const n=ranges.length
+    if(n<4)return {error:'測距点が不足しています。床に向けて静止してください'}
+    if(ranges[Math.ceil(.9*n)-1]-ranges[Math.floor(.1*n)]>Math.max(10,.06*ranges[Math.floor(.5*n)]))
+      return {error:'測距値が変動しています。足や配線を避けて静止してください'}
+    return stop
+  },
+  start(plan){
     if(staged.length)throw Error('手動走査の保持を解除してから開始してください')
     if(paused)throw Error('計測を再開してください')
     draftNumber('delay1')
-    for(const k of ['ix','iy','iz'])draftNumber(k)
+    if(!plan.handheld)for(const k of ['ix','iy','iz'])draftNumber(k)
+    if(plan.handheld && draftNumber('delay1')>280)throw Error('手持ち案内の静止時間に対して測定遅延が長すぎます。遅延の設定を確認してください')
     $('mode').selectedIndex=1
     $('positionMode').selectedIndex=0
     $('handheld').checked=$('use2').checked=$('guided').checked=false
@@ -711,21 +772,21 @@ const coach=setupCoach({
     $('startFloor').click()
     return demo()?null:sessions.at(-1)
   },
-  samples(from){
+  samples(from,handheld){
     const a=sensors[0].attempts,delay=draftNumber('delay1')
+    if(handheld)return {rows:[],end:a.length,reset:!scanning || from>a.length}
     let end=from
     while(end<a.length && a[end].recorded-delay/1000<=pose.time)end++
     const rows=floorSamples(a.slice(from,end),1,delay,scanHistory,pose)
     return {rows,end,reset:!scanning || from>a.length}
   },
   freeze(floor){
-    const sweep=currentSweep(floor)
     const session=sessions.at(-1)
     if(!demo() && session){
       const name=floor.targetMm+' mm　走査 '+floor.stage
       $('sessions').options[sessions.length-1].textContent=name
     }
-    return sweep
+    try{return currentSweep(floor)}catch(e){return {error:e.message,floor}}
   },
   stop(){
     scanning=false
@@ -757,14 +818,17 @@ setInterval(()=>{
     const g=nominal.clone().negate()
     if(coach.running() && stage%2){axes.forEach((k,i)=>g[k]=xy[i]*Math.tan(angle*rad));g.normalize()}
     const target=new T.Quaternion().setFromUnitVectors(g,up)
-    const dt=t-pose.time
-    const q=dt>0 && dt<.1?pose.q.clone().rotateTowards(target,dt*42*rad):target
-    const a=up.clone().applyQuaternion(q.clone().invert())
-    const delta=pose.q.clone().invert().multiply(q)
-    const w=new T.Vector3(delta.x,delta.y,delta.z).normalize()
-    w.multiplyScalar(dt>0 && dt<.1?pose.q.angleTo(q)*num('gyro')/(dt*rad):0)
-    ingest({id:num('imu'),status:0,t,values:[...a.clone().multiplyScalar(num('acc')).toArray(),...w.toArray()]})
-    ingest({id:1,status:0,t,values:[coach.plan().height/-nominal.dot(a)+12]})
+    // Preserve a uniform IMU sampling interval even on slow displays.
+    for(let i=0;i<3;i++){
+      const dt=.01,time=pose.time===undefined?t:pose.time+dt
+      const q=pose.time===undefined?target:pose.q.clone().rotateTowards(target,dt*35*rad)
+      const a=up.clone().applyQuaternion(q.clone().invert())
+      const delta=pose.q.clone().invert().multiply(q)
+      const w=new T.Vector3(delta.x,delta.y,delta.z).normalize()
+      w.multiplyScalar(pose.time===undefined?0:pose.q.angleTo(q)*num('gyro')/(dt*rad))
+      ingest({id:num('imu'),status:0,t:time,values:[...a.clone().multiplyScalar(num('acc')).toArray(),...w.toArray()]})
+      ingest({id:1,status:0,t:time,values:[coach.plan().height/-nominal.dot(a)+12]})
+    }
     return
   }
   const x=hold?0:scanning ? .76*Math.sin(2.1*t):.48*Math.sin(t),y=hold?0:scanning ? .72*Math.cos(1.3*t):.55*Math.cos(.67*t)

@@ -123,16 +123,20 @@ export const defaultCalibration=()=>({
   version:1,calibrated:false,rotation:[0,0,0,1],imu:[0,0,0],axis:'-Z',
   sensors:[1,2].map(id=>({id,axis:[0,0,-1],mount:[0,0,0],effective:true,offset:0,delayMs:0}))
 })
+const validBias=b=>Array.isArray(b) && b.length===3 && b.every(Number.isFinite) && Math.hypot(...b)<=20
 export function validateCalibration(c){
   const vector=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(Number.isFinite)
   const unit=(v,n)=>vector(v,n)&&Math.abs(Math.hypot(...v)-1)<1e-5
   if(c?.version!==1 || typeof c.calibrated!=='boolean' || !unit(c.rotation,4) || !vector(c.imu,3) ||
+     c.imuId!==undefined && ![5,6].includes(c.imuId) ||
+     c.gyroBias!==undefined && (c.imuId===undefined || !validBias(c.gyroBias)) ||
      typeof c.axis!=='string' || !/^[+-][XYZ]$/.test(c.axis) ||
      !Array.isArray(c.sensors) || c.sensors.length!==2 ||
      !c.sensors.every((s,i)=>s?.id===i+1 && unit(s.axis,3) && vector(s.mount,3) &&
        (s.effective===undefined || typeof s.effective==='boolean') && Number.isFinite(s.offset) && Number.isFinite(s.delayMs) && s.delayMs>=0 && s.delayMs<=500))
     throw Error('校正 JSON の形式・単位ベクトル・数値を確認してください')
-  return {version:1,calibrated:c.calibrated,rotation:[...c.rotation],imu:[...c.imu],axis:c.axis,
+  return {version:1,calibrated:c.calibrated,
+    ...(c.imuId!==undefined?{imuId:c.imuId}:{}),...(c.gyroBias?{gyroBias:[...c.gyroBias]}:{}),rotation:[...c.rotation],imu:[...c.imu],axis:c.axis,
     sensors:c.sensors.map(s=>({id:s.id,axis:[...s.axis],mount:[...s.mount],effective:s.effective??!c.calibrated,offset:s.offset,delayMs:s.delayMs}))}
 }
 // The heights label the operator's targets only. None is a known input to
@@ -148,6 +152,8 @@ export function validateSettings(m){
     !Number.isFinite(m.limit) || m.limit<0 || m.limit>89)throw Error('計測設定が不正です')
   const validated={imu:m.imu,mode:m.mode,position:m.position,acc:m.acc,gyro:m.gyro,limit:m.limit,
     calibration:validateCalibration(m.calibration)}
+  if(validated.calibration.imuId!==undefined && validated.calibration.imuId!==m.imu)
+    throw Error('校正値の IMU と記録の IMU が一致しません')
   if(m.floor!==undefined){
     const {version,group,stage,targetMm,square,splitUs,endUs,axis,delayMs,imuMount,startMm,secondMm}=m.floor??{}
     const heights=floorHeights(square,startMm,secondMm)
@@ -160,6 +166,28 @@ export function validateSettings(m){
        !/^[+-][XYZ]$/.test(axis) || !Number.isFinite(delayMs) || delayMs<0 || delayMs>500)
       throw Error('床面走査の高さ・区間・設定を確認してください')
     validated.floor={version,group,stage,targetMm,square,splitUs,endUs,axis,delayMs}
+    const {holdsUs,zeroUs,zeroDps,startsUs}=m.floor
+    if(zeroUs!==undefined || zeroDps!==undefined){
+      if(!Array.isArray(holdsUs) || !validBias(zeroDps) ||
+         (stage===1? !Number.isSafeInteger(zeroUs) || zeroUs<=0 || zeroUs+1980000>holdsUs[0] : zeroUs!==undefined))
+        throw Error('手持ち走査のジャイロ零点または静置時刻が不正です')
+      validated.floor.zeroDps=[...zeroDps]
+      if(stage===1)validated.floor.zeroUs=zeroUs
+    }
+    if(holdsUs!==undefined){
+      if(!Array.isArray(holdsUs) || holdsUs.length!==34 || m.mode!==1 ||
+         holdsUs.some((t,i)=>!Number.isSafeInteger(t) || t<=0 || (i && t-holdsUs[i-1]<350000)) ||
+         holdsUs[16]!==splitUs || holdsUs[33]!==endUs)throw Error('手持ち走査の静止時刻が不正です')
+      validated.floor.holdsUs=[...holdsUs]
+    }
+    if(startsUs!==undefined){
+      if(!validated.floor.holdsUs || !Array.isArray(startsUs) || startsUs.length!==8 ||
+         startsUs.some((t,i)=>{
+           const k=17*Math.floor(i/4)+4*(i%4)
+           return !Number.isSafeInteger(t) || t<holdsUs[k] || t>holdsUs[k+1]-350000 || i%4===0 && t!==holdsUs[k]
+         }))throw Error('手持ち走査の方向別の開始時刻が不正です')
+      validated.floor.startsUs=[...startsUs]
+    }
     if(imuMount)validated.floor.imuMount=[...imuMount]
     if(startMm!==undefined)validated.floor.startMm=startMm
     if(secondMm!==undefined)validated.floor.secondMm=secondMm
@@ -192,7 +220,7 @@ export async function captureCsv(blob,settings){
         let tag=''
         if(floor){
           const time=Number(row.slice(0,row.indexOf(',')))
-          const pass=time>floor.endUs?'':time<floor.splitUs?1:2
+          const pass=time>floor.endUs || time<=floor.zeroUs?'':time<floor.splitUs || floor.holdsUs && time===floor.splitUs?1:2
           tag=','+floor.stage+','+floor.targetMm+','+pass
         }
         lines[i]=row+tag+','+(line===1?encoded:'')+'\r\n'

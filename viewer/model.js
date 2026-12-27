@@ -44,7 +44,7 @@ export class Pose {
     if(!Number.isFinite(t) || !g || !Number.isFinite(g) || dt<=0) return
     this.time=t
     this.integrate(dt,a,w,inertial,g,translate)
-    this.history.push({t,q:this.q.clone(),p:this.position.clone(),speed:w?w.length()/rad:0,
+    this.history.push({t,q:this.q.clone(),p:this.position.clone(),a,w,speed:w?w.length()/rad:0,
       norm:g,vertical:a.clone().applyQuaternion(this.q).z-1})
     while(this.history.length>2 && this.history[1].t<t-.6)this.history.shift()
   }
@@ -210,11 +210,11 @@ export function robustPlane(points){
 }
 
 // Chunked pose history for re-projecting a measurement with a changed delay.
-const stride=11
+const stride=17
 export class PoseTape {
   blocks=[]
   length=0
-  push({t,q,p,speed,norm,vertical}){
+  push({t,q,p,speed,norm,vertical,a,w},rawGyro=w){
     const i=this.length++
     if(i%4096===0)this.blocks.push(new Float64Array(4096*stride))
     const data=this.blocks[Math.floor(i/4096)],offset=(i%4096)*stride
@@ -224,6 +224,12 @@ export class PoseTape {
     data[offset+8]=speed
     data[offset+9]=norm
     data[offset+10]=vertical
+    a?.toArray(data,offset+11)
+    rawGyro?.toArray(data,offset+14)
+  }
+  raw(i){
+    const data=this.blocks[Math.floor(i/4096)],offset=(i%4096)*stride
+    return {t:data[offset],a:new V().fromArray(data,offset+11),w:new V().fromArray(data,offset+14)}
   }
   time(i){return this.blocks[Math.floor(i/4096)][(i%4096)*stride]}
   get(i){
@@ -231,14 +237,18 @@ export class PoseTape {
     return {t:data[offset],q:new Q().fromArray(data,offset+1),p:new V().fromArray(data,offset+5),speed:data[offset+8],
       norm:data[offset+9],vertical:data[offset+10]}
   }
-  at(t,pose){
-    if(!this.length || t<this.time(0) || t>this.time(this.length-1))return
-    let lo=0,hi=this.length-1
+  lowerBound(t){
+    let lo=0,hi=this.length
     while(lo<hi){
       const mid=Math.floor((lo+hi)/2)
       if(this.time(mid)<t)lo=mid+1
       else hi=mid
     }
+    return lo
+  }
+  at(t,pose){
+    if(!this.length || t<this.time(0) || t>this.time(this.length-1))return
+    const lo=this.lowerBound(t)
     return pose.at(t,lo?[this.get(lo-1),this.get(lo)]:[this.get(0)])
   }
 }

@@ -10,12 +10,18 @@
 <button id="hold" hidden>鉛直に固定</button><button id="pause">計測停止</button><span id="status">待機中</span><a id="capture">生データ CSV</a><select id="sessions" hidden aria-label="保存区間"></select></header>
 <dialog id="wizard" aria-labelledby="floorTitle">
   <div class="wiz-head"><h1 id="floorTitle">床面校正</h1><span id="wizSource"></span><button id="wizClose" aria-label="校正画面を閉じる">閉じる</button></div>
-  <label id="areaChoice">水平面と設置高<select id="floorArea">
-    <option value="small">50 cm 四方　20 cm → 50 cm（＋1 m）</option>
-    <option value="smallSpan">50 cm 四方　20 cm → 1 m</option>
-    <option value="smallHigh">50 cm 四方　50 cm → 1 m</option>
-    <option value="wide">広い床　50 cm → 1 m（＋2 m）</option>
-  </select></label>
+  <div id="areaChoice">
+    <label>保持方法<select id="support">
+      <option value="hand">手持ち（静止補正）</option>
+      <option value="fixed">固定支点・雲台</option>
+    </select></label>
+    <label>水平面と設置高<select id="floorArea">
+      <option value="small">50 cm 四方　20 cm → 50 cm（＋1 m）</option>
+      <option value="smallSpan">50 cm 四方　20 cm → 1 m</option>
+      <option value="smallHigh">50 cm 四方　50 cm → 1 m</option>
+      <option value="wide">広い床　50 cm → 1 m（＋2 m）</option>
+    </select></label>
+  </div>
   <ol id="steps">
     <li><b>1</b><div>50 cm<span>基本</span></div></li>
     <li><b>2</b><div>1 m<span>基本</span></div></li>
@@ -64,6 +70,7 @@
   <details id="wizReport" hidden><summary>推定値と採否の詳細</summary><button id="wizDecisions" hidden>点ごとの判定を保存（CSV）</button><pre id="wizDetail"></pre></details>
   <div id="wizFiles"></div>
   <div class="wiz-foot">
+    <button id="wizPartial" hidden>途中の CSV を保存</button>
     <button id="wizReset">最初から</button>
     <button id="wizRetry">この高さを再測定</button>
     <button id="wizBack">2段階に戻る</button>

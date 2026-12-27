@@ -9,12 +9,12 @@ const name=i=>i?'MB1240':'TSD20'
 
 function observations(rows,mergeRepeated){
   const bins=new Map()
-  const data=rows.map(({t,recorded,pass,attitude,raw,speed=0,norm=1,dz=0})=>{
+  const data=rows.map(({t,recorded,pass,arc,attitude,raw,speed=0,norm=1,dz=0})=>{
     const g=up.clone().applyQuaternion(attitude.clone().invert())
     // Unit sphere cells of about four degrees, independent of the nominal axis.
     const bin=g.toArray().map(x=>Math.round(15*x)).join(',')
     bins.set(bin,(bins.get(bin)??0)+1)
-    return {t,recorded,pass,g,attitude,raw,speed,norm,dz,bin}
+    return {t,recorded,pass,arc,g,attitude,raw,speed,norm,dz,bin}
   })
   let jumps=0,weight=0,minG=Infinity,maxG=0,maxSpeed=0
   for(const [i,p] of data.entries()){
@@ -100,7 +100,8 @@ function advance(state,blocks,step,effective,learn){
 function evaluate(scans,state,effective,learn,linearize,acceptedOnly=false){
   const {size,blocks}=layout(state,effective,learn)
   const qr=linearize?new LeastSquares(size):null
-  const row=new Float64Array(size+1)
+  const noise=learn && acceptedOnly?new LeastSquares(size):null
+  const row=new Float64Array(size+1),score=noise?new Float64Array(size+1):null
   let cost=0
   for(const {slot:i,level,data,scale} of scans){
     const {axis,mount,offset}=state.sensors[i],{start,u,v}=blocks[i]
@@ -126,11 +127,16 @@ function evaluate(scans,state,effective,learn,linearize,acceptedOnly=false){
         row[j++]=distance*g.dot(u)*w/c
         row[j]=distance*g.dot(v)*w/c
       }
+      if(noise){
+        const amplitude=w*r*Math.sqrt(p.copies??1)
+        for(let k=0;k<size;k++)score[k]=row[k]*amplitude
+        noise.add(score)
+      }
       row[size]=-w*r
       qr.add(row)
     }
   }
-  return {cost:cost/scans.length,qr,blocks}
+  return {cost:cost/scans.length,qr,blocks,noise}
 }
 
 function parameters({axis,mount,offset},effective){
@@ -215,7 +221,7 @@ function optimize(scans,nominal,effective,learn,initial,limit=30){
 
 function verticalErrors(scan,sensor,height,effective){
   const {axis,mount,offset}=parameters(sensor,effective)
-  return scan.data.map(p=>height+p.dz+p.g.dot(mount)+(p.raw+offset)*p.g.dot(axis))
+  return scan.data.map(p=>height+p.dz+(p.shift??0)+p.g.dot(mount)+(p.raw+offset)*p.g.dot(axis))
 }
 
 // Freeze a single mask after the robust fit. Do not iteratively clip new
@@ -250,7 +256,7 @@ function summarize(scan,sensor,height,effective,learn,points,issues,shift,decisi
     angles.push(Math.acos(Math.min(1,Math.max(-1,c)))/rad)
     const a=p.g.dot(tangent),b=p.g.dot(bitangent)
     x+=a;y+=b;xx+=a*a;yy+=b*b;xy+=a*b
-    if(points)points.push(mount.clone().addScaledVector(axis,d).applyQuaternion(p.attitude).addScaledVector(up,p.dz+shift))
+    if(points)points.push(mount.clone().addScaledVector(axis,d).applyQuaternion(p.attitude).addScaledVector(up,p.dz+shift+(p.shift??0)))
   }
   const n=abs.length
   if(invalid)fail('physical')
@@ -273,6 +279,39 @@ function summarize(scan,sensor,height,effective,learn,points,issues,shift,decisi
   return {...stats,span,minor,rms,mae:sum(abs)/n,p95:abs[Math.ceil(.95*n)-1]}
 }
 
+// Handheld sweeps share sensor geometry but each out-and-back movement
+// has its own unknown IMU reference height. Only relative displacements
+// inside that movement are integrated. Fixed-pivot scans keep one height.
+function splitArcs(scans){
+  if(scans.every(s=>s.data.every(p=>p.arc===undefined)))return null
+  const pieces=[]
+  for(const scan of scans){
+    const arcs=new Map()
+    for(const p of scan.data){
+      if(!Number.isInteger(p.arc) || p.arc<0 || p.arc>=8 || scan.index!==0)return []
+      if(!arcs.has(p.arc)){
+        const piece={...scan,level:pieces.length,parent:scan.level,data:[]}
+        pieces.push(piece)
+        arcs.set(p.arc,piece)
+      }
+      arcs.get(p.arc).data.push(p)
+    }
+    if(arcs.size<4 || [...arcs.values()].some(a=>a.data.length<3))return []
+  }
+  return pieces
+}
+
+function alignArcs(pieces,heights){
+  if(!pieces)return heights
+  const groups=[]
+  for(const {level,parent} of pieces)(groups[parent]??=[]).push(heights[level])
+  const centers=groups.map(a=>median(a))
+  for(const {level,parent,data} of pieces){
+    for(const p of data)p.shift=heights[level]-centers[parent]
+  }
+  return centers
+}
+
 function estimate(levels,nominal,{mounts=[],effective=true,learn=true,mergeRepeated=true,decisions=false},points){
   const scans=[],issues=[],results=levels.map(groups=>groups.map(()=>null))
   const selected=levels[0].map((rows,i)=>rows.length?i:-1).filter(i=>i>=0)
@@ -293,44 +332,64 @@ function estimate(levels,nominal,{mounts=[],effective=true,learn=true,mergeRepea
   const sensors=results[0]
   if(issues.length)return {issues,sensors}
   const direction=nominal.clone().normalize()
-  let {state,issue,trace}=optimize(scans,direction,effective,learn)
-  const retained=scans.map(s=>classify(s,state.sensors[s.slot],state.heights[s.level],effective))
+  const pieces=splitArcs(scans)
+  if(pieces && !pieces.length)return {issues:[{code:'arcs'}],sensors}
+  const blocksToFit=pieces??scans
+  let {state,issue,trace}=optimize(blocksToFit,direction,effective,learn)
+  const initialHeights=alignArcs(pieces,state.heights)
+  const retained=scans.map(s=>classify(s,state.sensors[s.slot],initialHeights[s.level],effective))
+  const toRefit=pieces?.map(p=>({...p,data:p.data.filter(r=>r.accepted)}))??retained
+  if(pieces && toRefit.some(p=>p.data.length<3))issues.push({code:'arcs'})
   let refitAt
-  if(!issue && retained.some((s,i)=>s.data.length<scans[i].data.length) &&
+  if(!issue && !issues.length && retained.some((s,i)=>s.data.length<scans[i].data.length) &&
      retained.every((s,i)=>s.data.length>=Math.max(12,.65*scans[i].data.length))){
     refitAt=trace.length-1
-    const refit=optimize(retained,direction,effective,learn,state,30-refitAt)
+    const refit=optimize(toRefit,direction,effective,learn,state,30-refitAt)
     state=refit.state
     issue=refit.issue
     trace.push(...refit.trace.slice(1))
   }
   if(issue)issues.push({code:issue})
-  const {heights}=state,height=heights[0]
+  const heights=alignArcs(pieces,state.heights),height=heights[0]
   if(heights.some((h,i)=>i && h<1.3*heights[i-1]))issues.push({code:'spacing'})
   for(const scan of scans){
     const h=heights[scan.level]
     results[scan.level][scan.index]=summarize(scan,state.sensors[scan.slot],h,effective,learn,points,issues,h-height,points && decisions)
   }
-  const {qr}=evaluate(scans,state,effective,learn,true,true)
+  const {qr,blocks,noise}=evaluate(blocksToFit,state,effective,learn,true,true)
   const condition=qr?.condition()??Infinity
   if(!(condition<5000))issues.push({code:'rank'})
+  else if(noise){
+    for(const [slot,index] of selected.entries()){
+      const k=blocks[slot].start+(effective?3:1)
+      sensors[index].angularScatter=Math.sqrt(qr.variance(k,noise)+qr.variance(k+1,noise))/rad
+    }
+  }
   const active=results.flat().filter(Boolean)
   for(const sensor of active)sensor.condition=condition
   const n=sum(active.map(s=>s.n))
   const rms=n?Math.sqrt(sum(active.map(s=>s.n*square(s.rms??0)))/n):null
-  return {issues,sensors,height,heights,additional:results.slice(1),rms,condition,
+  return {issues,sensors,height,heights,arcHeights:pieces?state.heights:undefined,additional:results.slice(1),rms,condition,
     refitAt,iterations:Math.max(0,trace.length-1),objective:trace.at(-1)?.cost,trace}
 }
 
 // Compare the complete effective origins (m + delta b), including their
 // axial components. The orthogonal components alone depend on the fitted b.
-function disagreement(a,b){
+function disagreement(a,b,nominal){
   const origin=s=>s.mount.clone().addScaledVector(s.axis,s.offset)
   const heights=a.heights.map((h,i)=>Math.abs(h-b.heights[i]))
   return {heights,sensors:a.sensors.map((s,i)=>{
     if(!s)return null
     const t=b.sensors[i]
-    return {angle:s.axis.angleTo(t.axis)/rad,origin:origin(s).distanceTo(origin(t)),offset:Math.abs(s.offset-t.offset)}
+    const delta=origin(s).sub(origin(t))
+    const originGap=delta.length()
+    // At a common raw range, project the same two fitted rays onto
+    // gravity. Maximize over the azimuth of a 30 degree body tilt.
+    delta.addScaledVector(s.axis,12000).addScaledVector(t.axis,-12000)
+    const nadir=Math.abs(delta.dot(nominal))
+    const lateral=Math.sqrt(Math.max(0,delta.lengthSq()-nadir*nadir))
+    return {angle:s.axis.angleTo(t.axis)/rad,origin:originGap,offset:Math.abs(s.offset-t.offset),
+      nadir12:nadir,tilted12:nadir*Math.cos(30*rad)+lateral*Math.sin(30*rad)}
   })}
 }
 
@@ -363,7 +422,7 @@ export function fitSweep(groups,nominal,options={}){
   }
   result.halves=halves.map(h=>estimate(h,nominal,options))
   if(result.halves.every(h=>h.heights && h.sensors.every((s,i)=>!!s===!!groups[i].length))){
-    result.difference=disagreement(...result.halves)
+    result.difference=disagreement(...result.halves,nominal.clone().normalize())
   }
   if(!result.difference || result.halves.some(h=>h.issues.length)){
     result.issues.push({code:'split'})
@@ -398,20 +457,21 @@ export function decisionCsv(fit,saved){
 }
 
 const messages={
+  arcs:'手持ち走査に欠測があります。各方向で中央と途中の角度を含めて静止してください',
   spacing:'高さが近すぎるか順序が逆です。前回の1.3倍以上の高さで走査してください',
   selection:'各高さで同じ測距器を選択してください',time:'走査時刻が不正です',
   count:'は12点以上必要です',input:'距離・姿勢・取付位置・IMU の値を確認してください',
   empty:'校正用の測距点がありません',physical:'支点高・測距軸または補正距離が不正です',
   grazing:'基準軸が水平に近いか上向きです。基準軸と走査範囲を確認してください',
   step:'物理的に妥当な範囲で誤差を減らせません。基準軸と支点の固定を確認してください',
-  convergence:'床校正が収束しません。支点を固定してゆっくり再走査してください',
+  convergence:'床校正が収束しません。高さの変動を抑えて再走査してください',
   rank:'高さ・原点・軸を分離できません。真下から斜めまで広く走査してください',
   inliers:'有効な床点が不足しています。遮蔽と支点の移動を確認してください',
   span:'傾斜角幅が不足しています。両端を除いて12°以上必要です',
   direction:'傾きが一方向に偏っています。前後左右に走査してください',
   residual:'床残差が大きすぎます。水平な床、遅延、支点の固定を確認してください',
   split:'前半または後半で推定できません。前後左右の走査を2回繰り返してください',
-  unstable:'前後半で高さ・原点・軸が一致しません。支点を固定し同じ範囲を2回走査してください',
+  unstable:'前後半で高さ・原点・軸が一致しません。高さの変動を抑え、同じ範囲を2回走査してください',
   plane:'床点が直線状または分散過大です。前後左右に走査してください'
 }
 

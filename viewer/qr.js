@@ -40,6 +40,21 @@ export class LeastSquares {
     }
     return backSolve(qr.r,qr.r.map(row=>row[n]))
   }
+  // HC0 diagonal with the final weights held fixed. R is the weighted
+  // design factor. Noise contains QR rows of J times w times the residual.
+  // Solve R' R v = e_i, then the variance is ||noise.R v||^2.
+  variance(i,noise){
+    const n=this.r.length
+    const v=new Float64Array(n)
+    for(let j=0;j<n;j++){
+      if(!(Math.abs(this.r[j][j])>1e-14))return Infinity
+      let a=Number(i===j)
+      for(let k=0;k<j;k++)a-=this.r[k][j]*v[k]
+      v[j]=a/this.r[j][j]
+    }
+    backSolve(this.r,v)
+    return noise.r.reduce((s,row)=>s+v.reduce((d,x,k)=>d+x*row[k],0)**2,0)
+  }
   // Same diagnostic as the original solver, sqrt(cond_inf(J'J)) with
   // unit-length columns. Neither normal equations nor damping enter the solve.
   condition(){
