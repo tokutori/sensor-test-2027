@@ -3,12 +3,13 @@ import {floorMessage,decisionCsv} from './floor.js'
 import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan,handReading,checkRest,restRanges,handSweep,gyroZero,displacement} from './sweep.js'
 import * as T from './three.js'
 import {setupRiver,download} from './river.js'
-import {viewerVersion,reportCsv,readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
+import {viewerCommit,viewerDate,reportCsv,readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
 import {sensitivity,robustPlane,worldPose,PoseTape,frameCloud,viewBasis,gridStep} from './model.js'
 import {Pose,decode,project,projectTarget,fitPlane,perpendicular,up,rad,solveFloor} from './model.js'
 
 const $=id=>document.getElementById(id)
-for(const label of document.querySelectorAll('.viewerVersion'))label.textContent=viewerVersion
+for(const label of document.querySelectorAll('.viewerVersion'))
+  label.textContent=viewerCommit?viewerCommit+' · '+viewerDate:'コミット不明'
 const num=id=>Number($(id).value)
 const fmt=x=>Number.isFinite(x)?x.toFixed(1):'—'
 const row=(name,x)=>'<div class="row">'+name+'<output>'+x+'</output></div>'
@@ -492,7 +493,7 @@ for(const s of sensors){
 function selectBank(){
   $('levelState').textContent=''
   $('recordVersion').hidden=!replay()
-  $('recordVersion').textContent=records.viewerVersion?'記録時 '+records.viewerVersion:'記録時の版は不明'
+  $('recordVersion').textContent=records.viewerCommit?'記録時 '+records.viewerCommit:'記録時のコミット不明'
   $('startFloor').hidden=replay()
   $('wizardOpen').hidden=$('coachOpen').hidden=replay()
   if(replay())$('manual').open=true

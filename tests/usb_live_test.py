@@ -7,10 +7,38 @@ from datetime import datetime
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from build_viewer import ASSETS, STAMP, build_viewer
 from usb_live import Bridge, Decoder
 from capture_csv import Capture, ROW, csv_rows
+
+
+class ViewerBuild(unittest.TestCase):
+    def test_checkout_and_archive(self):
+        stamp = b"0123456789abcdef" * 2 + b"01234567 2026-12-27"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            viewer = root / "viewer"
+            viewer.mkdir()
+            for name in ASSETS:
+                (viewer / name).touch()
+            source = viewer / "records.js"
+            source.write_bytes(b"'" + STAMP + b"'")
+            # An extracted source tree must never inherit a parent repository's HEAD.
+            with patch("build_viewer.subprocess.check_output", return_value=stamp + b"\n") as git:
+                self.assertEqual(build_viewer(root)["records.js"], b"''")
+                git.assert_not_called()
+                (root / ".git").mkdir()
+                checkout = build_viewer(root)
+                self.assertEqual(checkout["records.js"], b"'" + stamp + b"'")
+                self.assertIn(STAMP, source.read_bytes())
+                (root / ".git").rmdir()
+                source.write_bytes(checkout["records.js"])
+                self.assertEqual(build_viewer(root), checkout)
+                git.assert_called_once()
 
 
 class Framing(unittest.TestCase):

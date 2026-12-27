@@ -13,9 +13,13 @@ from pathlib import Path
 import serial
 from aiohttp import web
 from serial.tools import list_ports
+from build_viewer import build_viewer
 from capture_csv import Capture, HEADER, ROW, csv_rows
 
-VIEWER = Path(__file__).resolve().parents[1] / "viewer"
+CONTENT_TYPES = {
+    ".html": "text/html", ".css": "text/css", ".js": "text/javascript",
+    ".woff2": "font/woff2", ".txt": "text/plain",
+}
 MAGIC = b"S27!"
 
 
@@ -208,6 +212,8 @@ class Bridge:
 
 
 def make_app(bridge, port):
+    assets = build_viewer()
+
     @web.middleware
     async def local_only(request, handler):
         if request.host not in (f"localhost:{port}", f"127.0.0.1:{port}"):
@@ -216,14 +222,12 @@ def make_app(bridge, port):
 
     async def asset(request):
         name = request.path[1:] or "index.html"
-        return web.FileResponse(VIEWER / name, headers={"Cache-Control": "no-store"})
+        return web.Response(body=assets[name], content_type=CONTENT_TYPES[Path(name).suffix],
+                            headers={"Cache-Control": "no-store"})
 
     app = web.Application(middlewares=[local_only])
     app.cleanup_ctx.append(bridge.lifetime)
-    for name in (
-        "", "index.html", "style.css", "app.js", "log.js", "live.js", "klee.woff2", "OFL.txt",
-        "model.js", "floor.js", "coach.js", "qr.js", "sweep.js", "records.js", "river.js", "video.js", "waves.js", "three.js", "three-license.txt",
-    ):
+    for name in ("", *assets):
         app.router.add_get("/" + name, asset)
     app.router.add_get("/usb", bridge.websocket)
     app.router.add_get("/capture/{key}.csv", bridge.download)

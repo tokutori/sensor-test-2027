@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {Vector3 as V,Quaternion as Q} from './three.js'
 import {up,rad,viewBasis,frameCloud,gridStep,solveFloor} from './model.js'
-import {viewerVersion,reportCsv,captureCsv,defaultCalibration,readRecords,rangeBand,validateSettings} from './records.js'
+import {viewerCommit,reportCsv,captureCsv,defaultCalibration,readRecords,rangeBand,validateSettings} from './records.js'
 import {sweepPlan,guideStep,guideTarget,floorSamples,SweepCoverage,squareFootprint,squareCoverage} from './sweep.js'
 
 const axis=new V(0,0,-1),plan=sweepPlan(true)[0]
@@ -61,23 +61,25 @@ for(const options of [settings,{...settings,floor},{...settings,floor:span}]){
   const blob=await captureCsv(new Blob([csv]),options)
   const data=readRecords(await blob.arrayBuffer(),'sweep.csv')
   assert.deepEqual(data.settings,options)
-  assert.equal(data.viewerVersion,viewerVersion)
+  assert.equal(data.viewerCommit??'',viewerCommit)
   assert.equal(data.length,4)
   assert.equal(data[2].status,7)
   assert.equal(data[2].values[0],0)
   const rows=(await blob.text()).trim().split('\r\n').map(l=>l.split(','))
-  assert.deepEqual(rows[0].slice(-2),['viewer_version','settings_base64'])
-  assert.equal(rows[1].at(-2),viewerVersion)
+  assert.deepEqual(rows[0].slice(-2),['viewer_commit','settings_base64'])
+  assert.equal(rows[1].at(-2),viewerCommit)
   assert.ok(rows.slice(2).every(r=>r.at(-2)===''))
   assert.ok(rows.every(r=>r.length===rows[0].length))
   assert.deepEqual(rows.slice(2).map(r=>r.at(-1)),['','',''])
   if(options.floor)assert.deepEqual(rows.slice(1).map(r=>r[rows[0].indexOf('floor_pass')]),['1','2','2',''])
 }
-assert.match(viewerVersion,/^v\d{4}\.\d{2}\.\d{2}\.\d+$/)
-assert.equal(reportCsv(['x,y','1,2','3,4']),'x,y,viewer_version\r\n1,2,'+viewerVersion+'\r\n3,4,')
-assert.equal(readRecords(new TextEncoder().encode(csv),'old.csv').viewerVersion,undefined)
-const other=csv.replace('source','source,viewer_version').replace('実測','実測,v2025.01.02.3')
-assert.equal(readRecords(new TextEncoder().encode(other),'other.csv').viewerVersion,'v2025.01.02.3')
+assert.ok(!viewerCommit || /^[a-f0-9]{10}$/.test(viewerCommit))
+assert.equal(reportCsv(['x,y','1,2','3,4']),'x,y,viewer_commit\r\n1,2,'+viewerCommit+'\r\n3,4,')
+assert.equal(readRecords(new TextEncoder().encode(csv),'old.csv').viewerCommit,undefined)
+const other=csv.replace('source','source,viewer_commit').replace('実測','実測,abc012def3')
+assert.equal(readRecords(new TextEncoder().encode(other),'other.csv').viewerCommit,'abc012def3')
+const invalid=other.replace('abc012def3','abc012def3-2026-12-27')
+assert.equal(readRecords(new TextEncoder().encode(invalid),'invalid.csv').viewerCommit,undefined)
 const large=await captureCsv(new Blob([csv,...Array(9000).fill(csv.slice(csv.indexOf('\n')+1))]),{...settings,floor})
 const content=await large.text()
 assert.ok(content.length>1024*1024)
