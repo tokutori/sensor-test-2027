@@ -22,19 +22,20 @@ export class Pose {
   still = 0
   history = []
   // MB1240 records are timestamped at the rising edge, before pulse completion.
-  at(t) {
-    const last=this.history.at(-1)
-    if(!last || t>last.t || last.t-t>.6)return
-    const copy=a=>({attitude:a.q.clone(),position:a.p.clone(),speed:a.speed})
-    if(t===last.t)return copy(last)
-    for(let i=this.history.length-2;i>=0;i--){
-      const a=this.history[i],b=this.history[i+1]
-      if(a.t>t)continue
-      if(t===a.t)return copy(a)
-      if(b.t-a.t>.1)return
-      const f=(t-a.t)/(b.t-a.t)
-      return {attitude:a.q.clone().slerp(b.q,f),position:a.p.clone().lerp(b.p,f),speed:a.speed+(b.speed-a.speed)*f}
+  at(t,history=this.history) {
+    const last=history.at(-1)
+    if(!last || t>last.t || t<history[0].t)return
+    let i=0,j=history.length-1
+    while(i<j){
+      const mid=Math.ceil((i+j)/2)
+      if(history[mid].t<=t)i=mid
+      else j=mid-1
     }
+    const a=history[i],b=history[i+1]
+    if(t===a.t)return {attitude:a.q.clone(),position:a.p.clone(),speed:a.speed}
+    if(!b || b.t-a.t>.100000001)return
+    const f=(t-a.t)/(b.t-a.t)
+    return {attitude:a.q.clone().slerp(b.q,f),position:a.p.clone().lerp(b.p,f),speed:a.speed+(b.speed-a.speed)*f}
   }
   update(t,a,w,inertial,translate=inertial) {
     const dt=t-this.time, g=a.length()
@@ -48,14 +49,16 @@ export class Pose {
     const vertical=a.clone().normalize()
     if(!inertial || !(dt<0.1)) {
       this.q.setFromUnitVectors(vertical,up)
-      this.velocity.setScalar(0)
-      this.still=0
-      return
+      if(!(dt<0.1)){
+        this.velocity.setScalar(0)
+        this.still=0
+        return
+      }
     }
-    const speed=w.length()
-    if(speed) this.q.multiply(new Q().setFromAxisAngle(w.clone().normalize(),speed*dt))
+    const speed=w?.length()??0
+    if(inertial && speed) this.q.multiply(new Q().setFromAxisAngle(w.clone().normalize(),speed*dt))
     const world=a.clone().applyQuaternion(this.q)
-    if(Math.abs(g-1)<0.12) {
+    if(inertial && Math.abs(g-1)<0.12) {
       const correction=new Q().setFromUnitVectors(world.clone().normalize(),up)
       this.q.premultiply(new Q().slerp(correction,1-Math.exp(-dt*2))).normalize()
     }
@@ -160,9 +163,12 @@ export function fitPlane(points) {
   return {center,normal:axes[a],rms:Math.sqrt(Math.max(0,m[a][a])/points.length)}
 }
 
-export function worldPose(attitude,position,rotation){
-  return rotation?{q:attitude.clone().premultiply(rotation),position:position.clone().applyQuaternion(rotation)}
-    :{q:attitude.clone(),position:position.clone()}
+export function worldPose(attitude,position,rotation,imu=new V(),initial=null){
+  const q=attitude.clone(),pivot=position.clone()
+  // Integrated displacement belongs to the IMU, not to the pivot.
+  if(initial)pivot.add(imu.clone().applyQuaternion(initial)).sub(imu.clone().applyQuaternion(q))
+  if(rotation){q.premultiply(rotation);pivot.applyQuaternion(rotation)}
+  return {q,position:pivot,imuPosition:pivot.clone().add(imu.clone().applyQuaternion(q))}
 }
 
 // Deterministic least-median seed followed by a least squares inlier fit.
@@ -189,4 +195,34 @@ export function robustPlane(points){
   const plane=fitPlane(inliers)
   if(plane)plane.rejected=points.length-inliers.length
   return plane
+}
+
+// Chunked pose history for re-projecting a measurement with a changed delay.
+export class PoseTape {
+  blocks=[]
+  length=0
+  push({t,q,p,speed}){
+    const i=this.length++
+    if(i%4096===0)this.blocks.push(new Float64Array(4096*9))
+    const data=this.blocks[Math.floor(i/4096)],offset=(i%4096)*9
+    data[offset]=t
+    q.toArray(data,offset+1)
+    p.toArray(data,offset+5)
+    data[offset+8]=speed
+  }
+  time(i){return this.blocks[Math.floor(i/4096)][(i%4096)*9]}
+  get(i){
+    const data=this.blocks[Math.floor(i/4096)],offset=(i%4096)*9
+    return {t:data[offset],q:new Q().fromArray(data,offset+1),p:new V().fromArray(data,offset+5),speed:data[offset+8]}
+  }
+  at(t,pose){
+    if(!this.length || t<this.time(0) || t>this.time(this.length-1))return
+    let lo=0,hi=this.length-1
+    while(lo<hi){
+      const mid=Math.floor((lo+hi)/2)
+      if(this.time(mid)<t)lo=mid+1
+      else hi=mid
+    }
+    return pose.at(t,lo?[this.get(lo-1),this.get(lo)]:[this.get(0)])
+  }
 }

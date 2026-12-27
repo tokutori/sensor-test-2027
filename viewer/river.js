@@ -135,7 +135,7 @@ export function setupRiver(refresh,diagnose){
     refresh()
   }
   $('points').onclick=()=>{
-    const lines=['time_us,sensor,x_m,y_m,z_mm,raw_mm,corrected_mm,tilt_deg,valid']
+    const lines=['time_us,sensor,x_m,y_m,z_mm,raw_mm,corrected_mm,tilt_deg,floor_candidate']
     tracks.forEach((track,i)=>{for(const p of track)lines.push([Math.round(p.t*1e6),i?'mb1240':'tsd20',p.x,p.y,p.z,p.raw,p.distance,p.angle,+p.valid].join(','))})
     download(new Blob([lines.join('\r\n')],{type:'text/csv'}),'points.csv')
   }
@@ -146,7 +146,7 @@ export function setupRiver(refresh,diagnose){
     add(i,s){
       const {point:{x,y,z},t,valid,raw,distance,angle}=s
       tracks[i].push({x:x/1000,y:y/1000,z,t,valid,raw,distance,angle,source:s})
-      last=t
+      last=Math.max(last??t,t)
     },
     validCount(i){return tracks[i].filter(p=>p.valid).length},
     reproject(fn){

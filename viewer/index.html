@@ -6,28 +6,34 @@
 <select id="source"><option>USB LIVE</option><option>DEMO</option><option>記録再解析</option></select>
 <button id="open">記録を開く</button><input type="file" hidden id="file" accept=".s27,.csv">
 <span id="storage"></span>
-<button id="hold" hidden>鉛直に固定</button><span id="status">待機中</span><a id="capture">生データ CSV</a></header>
+<button id="hold" hidden>鉛直に固定</button><button id="pause">計測停止</button><span id="status">待機中</span><a id="capture">生データ CSV</a><select id="sessions" hidden aria-label="保存区間"></select></header>
 <main>
 <aside>
+<h2>センサー表示</h2>
+<div id="sensorSwitches"></div>
+<p>非表示でも計測・記録は続きます。姿勢に使う IMU は下で選択します。</p>
 <h2>01　姿勢推定</h2>
 <label>IMU<select id="imu"><option value="5">MPU-6050</option><option value="6">ICM-45688-P</option></select></label>
-<label>推定<select id="mode"><option>3軸 重力</option><option>6軸 固定支点</option><option>6軸 相対位置</option></select></label>
+<label>姿勢<select id="mode"><option>3軸 重力</option><option>6軸 融合</option></select></label>
+<label>位置<select id="positionMode"><option>回転中心を固定</option><option>IMU 加速度を積分</option></select></label>
 <label>LSB / g<input id="acc" type="number" min="1" value="16384"></label>
 <label>LSB / (°/s)<input id="gyro" type="number" min="0.01" step="any" value="131"></label>
-<label>測距軸<select id="axis"><option>-Z</option><option>+Z</option><option>+X</option><option>-X</option><option>+Y</option><option>-Y</option></select></label>
 <button id="reset">原点・姿勢をリセット</button>
 <p id="note"></p>
-<h2>水平な床で角度校正</h2>
-<p>高さを固定し、床だけを前後・左右にゆっくり走査します。記録では時間窓を選んでください。</p>
+<h2>02　手動校正</h2>
+<div id="activeCal"></div>
+<button id="jsonOut">校正 JSON ↓</button><button id="jsonIn">校正 JSON 読込</button><input hidden id="jsonFile" type="file" accept=".json">
+<p>以下は校正用の下書きです。XYZ は回転中心からの機体座標（mm）。高さを固定して水平な床だけを前後左右に走査し、「校正」で確定してください。</p>
+<label class="mount">IMU XYZ<input id="ix" type="number" value="0" step="any"><input id="iy" type="number" value="0" step="any"><input id="iz" type="number" value="0" step="any"></label>
+<label>基準軸<select id="axis"><option>-Z</option><option>+Z</option><option>+X</option><option>-X</option><option>+Y</option><option>-Y</option></select></label>
 <label>各測距軸も推定<input type="checkbox" id="learnAxes" checked></label>
-<button id="startFloor">床の走査を開始</button>
-<button id="level">この床を水平に合わせる</button>
-<button id="unlevel">角度校正を解除</button>
-<p id="levelState">未校正</p>
-<h2>02　距離校正　/　mm</h2>
 <label>既知の斜距離<input id="reference" type="number" min="1" value="1000"></label>
 <div id="cal"></div>
 <p>静止させて既知距離に合わせます。補正量は直近の生値最大20件の平均から算出します。</p>
+<button id="startFloor">床の走査を開始</button>
+<button id="level">校正</button>
+<button id="discard">下書きを戻す</button>
+<p id="levelState"></p>
 <h2>03　床の抽出</h2>
 <label>許容傾斜 °<input type="number" id="limit" min="0" max="89" value="35"></label>
 <p>鉛直下向きが 0°。角度内の有効点を床候補として記録します。</p>
@@ -78,9 +84,12 @@
 <h2>姿勢　/　°</h2><div id="orient"></div>
 <h2>相対位置　/　mm</h2><div id="pos"></div>
 <div id="ranges"></div>
-<h2>直交最小二乗平面　/　mm</h2><div id="plane"></div>
+<div id="extras"></div>
+<h2>直交最小二乗平面　/　mm</h2>
+<label>平面を推定・表示<input type="checkbox" id="planeEnabled"></label>
+<div id="plane"></div>
 <label>外れ値を抑えて再推定<input id="robust" type="checkbox"></label>
-<label>各点から面への垂線<input type="checkbox" id="normals" checked></label>
+<label>各点から面への垂線<input type="checkbox" id="normals"></label>
 <label>垂線の表示間隔<select id="stride"><option value="1">全点</option><option value="5">5点ごと</option><option value="20">20点ごと</option></select></label>
 <p><span style="color:#90ed96">■ センサー側</span>　<span style="color:#ff81bd">■ 面の奥側</span></p>
 <button id="focusPlane">推定面を中心に拡大</button>

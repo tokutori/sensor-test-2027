@@ -1,9 +1,29 @@
 import assert from 'node:assert/strict'
 import {Vector3 as V,Quaternion as Q} from './three.js'
 import {Pose,project,up,rad,worldPose,fitPlane,floorCalibration,robustPlane,sensitivity} from './model.js'
-import {readRecords,rangeCheck,performanceRows} from './records.js'
+import {readRecords,rangeCheck,performanceRows,defaultCalibration,validateCalibration,captureHeader} from './records.js'
 import {estimate} from './waves.js'
 const near=(a,b,tol=1e-6)=>assert.ok(Math.abs(a-b)<tol,a+' != '+b)
+const cfg={imu:6,mode:1,position:0,acc:2048,gyro:16.4,limit:33,calibration:defaultCalibration()}
+cfg.calibration.imu=[5,10,15]
+cfg.calibration.sensors[0].mount=[30,10,0]
+cfg.calibration.sensors[1].delayMs=24
+assert.throws(()=>validateCalibration({...cfg.calibration,rotation:[0,0,0,0]}))
+const header=new TextEncoder().encode(captureHeader(cfg))
+const pc=new Uint8Array(header.length+53)
+pc.set(header)
+pc[header.length+25]=1
+const fromPC=readRecords(pc,'pc.s27')
+assert.deepEqual(fromPC.settings,cfg)
+const csv='time_us,seq,channel,value,unit,status,raw,settings_base64\r\n1,1,tsd20,200,mm,0,200,'+btoa(JSON.stringify(cfg))
+assert.deepEqual(readRecords(new TextEncoder().encode(csv),'pc.csv').settings,cfg)
+const sideways=new Q().setFromAxisAngle(new V(0,1,0),Math.PI/2)
+const fixedPivot=worldPose(sideways,new V(),null,new V(0,0,10))
+near(fixedPivot.imuPosition.x,10)
+const side=project(fixedPivot,new V(0,0,-1),800,35,new V(0,0,30))
+near(side.point.x,-770)
+assert.equal(side.valid,false)
+assert.ok(side.point.length()>0)
 for(const magic of ['S27LOG01','S27DEMO1']){
   const b=new ArrayBuffer(48),d=new DataView(b)
   new Uint8Array(b).set(new TextEncoder().encode(magic))
@@ -88,4 +108,15 @@ assert.ok(!short.error)
 const mixture=track.map(p=>({...p,z:p.z+12*Math.cos(2*Math.PI*(p.y-1.35*p.t))}))
 const pair=estimate(mixture,{secondary:true})
 near(pair.second.f,1.35,.04)
+const dropout=performanceRows([0,1,7,8].map((t,i)=>({t,usable:true,upper:false,angle:i<2?2:13})),null,0,9)
+near(dropout[0].seconds,9)
+near(dropout[0].gap,5000)
+near(dropout.find(b=>b.angle===0).seconds,2)
+near(dropout.find(b=>b.angle===0).gap,0)
+near(dropout.find(b=>b.angle===10).hz,1)
+const missing=dropout.find(b=>b.angle==='角度不明')
+near(missing.seconds,5)
+near(missing.gap,5000)
+near(missing.n,0)
+near(performanceRows([],null,0,10)[0].gap,10000)
 console.log('experiment tests passed')
