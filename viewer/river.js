@@ -162,6 +162,11 @@ export function setupRiver(refresh,diagnose){
       update()
     },
     reset(){tracks=[[],[]];last=undefined;invalidate();video.reset()},
+    bounds(){
+      if(!visible())return null
+      const end=$('follow').checked?(selected().at(-1)?.t??last):current
+      return [end-duration(),end]
+    },
     window(i){
       if(!visible())return null
       const end=$('follow').checked?(selected().at(-1)?.t??last):current

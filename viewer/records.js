@@ -121,7 +121,7 @@ export function performanceRows(events,reference,begin,end){
 
 export const defaultCalibration=()=>({
   version:1,calibrated:false,rotation:[0,0,0,1],imu:[0,0,0],axis:'-Z',
-  sensors:[1,2].map(id=>({id,axis:[0,0,-1],mount:[0,0,0],offset:0,delayMs:0}))
+  sensors:[1,2].map(id=>({id,axis:[0,0,-1],mount:[0,0,0],effective:true,offset:0,delayMs:0}))
 })
 export function validateCalibration(c){
   const vector=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(Number.isFinite)
@@ -130,10 +130,10 @@ export function validateCalibration(c){
      typeof c.axis!=='string' || !/^[+-][XYZ]$/.test(c.axis) ||
      !Array.isArray(c.sensors) || c.sensors.length!==2 ||
      !c.sensors.every((s,i)=>s?.id===i+1 && unit(s.axis,3) && vector(s.mount,3) &&
-       Number.isFinite(s.offset) && Number.isFinite(s.delayMs) && s.delayMs>=0 && s.delayMs<=500))
+       (s.effective===undefined || typeof s.effective==='boolean') && Number.isFinite(s.offset) && Number.isFinite(s.delayMs) && s.delayMs>=0 && s.delayMs<=500))
     throw Error('校正 JSON の形式・単位ベクトル・数値を確認してください')
   return {version:1,calibrated:c.calibrated,rotation:[...c.rotation],imu:[...c.imu],axis:c.axis,
-    sensors:c.sensors.map(s=>({id:s.id,axis:[...s.axis],mount:[...s.mount],offset:s.offset,delayMs:s.delayMs}))}
+    sensors:c.sensors.map(s=>({id:s.id,axis:[...s.axis],mount:[...s.mount],effective:s.effective??!c.calibrated,offset:s.offset,delayMs:s.delayMs}))}
 }
 export function validateSettings(m){
   if(![5,6].includes(m?.imu) || ![0,1].includes(m.mode) || ![0,1].includes(m.position) ||

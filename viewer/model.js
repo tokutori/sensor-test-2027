@@ -226,3 +226,139 @@ export class PoseTape {
     return pose.at(t,lo?[this.get(lo-1),this.get(lo)]:[this.get(0)])
   }
 }
+
+// Invert the column-normalized normal matrix. The square root of its
+// condition number estimates the conditioning of the weighted Jacobian.
+function floorStep(gram,b){
+  const n=b.length,s=gram.map((row,i)=>Math.sqrt(row[i]))
+  const fail=()=>{throw Error('高さ・原点・測距軸を分離できません。真下から斜めまで前後左右に広く走査してください')}
+  if(s.some(x=>!(x>1e-8)))fail()
+  const a=gram.map((row,i)=>row.map((x,j)=>x/s[i]/s[j]).concat(row.map((_,j)=>+(i===j))))
+  const norm=start=>Math.max(...a.map(r=>r.slice(start,start+n).reduce((sum,x)=>sum+Math.abs(x),0)))
+  const before=norm(0)
+  for(let i=0;i<n;i++){
+    let p=i
+    for(let j=i+1;j<n;j++)if(Math.abs(a[j][i])>Math.abs(a[p][i]))p=j
+    const pivot=a[p][i]
+    if(Math.abs(pivot)<1e-12)fail()
+    ;[a[i],a[p]]=[a[p],a[i]]
+    for(let j=0;j<2*n;j++)a[i][j]/=pivot
+    for(let j=0;j<n;j++)if(i!==j){
+      const k=a[j][i]
+      for(let l=0;l<2*n;l++)a[j][l]-=k*a[i][l]
+    }
+  }
+  const condition=Math.sqrt(before*norm(n))
+  if(!(condition<5000))throw Error('悪条件（条件数 '+condition.toFixed(0)+'）。走査角度を広げるか取付位置を指定してください')
+  return {condition,delta:a.map((row,i)=>b.reduce((sum,x,j)=>sum+row[n+j]*x/s[j],0)/s[i])}
+}
+
+// g = R_IMU^-1 Z. Each horizontal floor hit obeys H + g·(origin + raw*axis) = 0.
+// With a known mount only its axial correction is free. Otherwise estimate
+// the whole effective origin and split off its axial component at the end.
+export function solveFloor(groups,nominal,options={}){
+  const {mounts=[],effective=true,learn=true}=options
+  const median=xs=>xs.sort((a,b)=>a-b)[Math.floor(xs.length/2)]
+  let dim=1
+  const sensors=groups.map((rows,i)=>{
+    if(!rows.length)return null
+    const name=i?'MB1240':'TSD20'
+    if(rows.length<12)throw Error(name+' は12点以上必要です（現在 '+rows.length+' 点）')
+    const data=rows.map(({attitude,raw})=>{
+      if(!Number.isFinite(raw)||raw<=0||!(Math.abs(attitude?.lengthSq()-1)<.001))throw Error(name+' の距離または姿勢が不正です')
+      return {raw,attitude,g:up.clone().applyQuaternion(attitude.clone().invert())}
+    })
+    const axis=nominal.clone().normalize()
+    if(learn){
+      const init=robustPlane(data.map(({raw,g})=>g.clone().multiplyScalar(raw)))
+      if(init)axis.copy(init.normal).multiplyScalar(init.normal.dot(init.center)>0?-1:1)
+    }
+    const start=dim
+    dim+=(effective?3:1)+(learn?2:0)
+    return {data,axis,start,name,offset:0,mount:effective?new V():(mounts[i]??new V()).clone()}
+  })
+  const active=sensors.filter(Boolean)
+  if(!active.length)throw Error('校正用の測距点がありません')
+  let height=median(active.flatMap(({data,axis,mount})=>data.map(({raw,g})=>-raw*g.dot(axis)-g.dot(mount))))
+  let condition
+  for(let iter=0;iter<30;iter++){
+    const b=Array(dim).fill(0),gram=b.map(()=>b.slice())
+    for(const sensor of active){
+      const {data,axis,start,mount,offset,name}=sensor
+      const u=sensor.u=new V().crossVectors(axis,Math.abs(axis.z)<.9?up:new V(1,0,0)).normalize()
+      const v=sensor.v=axis.clone().cross(u)
+      const residuals=data.map(({g,raw})=>height+g.dot(mount)+(raw+offset)*g.dot(axis))
+      const cutoff=Math.max(2,6*median(residuals.map(Math.abs)))
+      const hits=sensor.hits=[]
+      data.forEach((row,i)=>{
+        const {g,raw}=row,r=residuals[i]
+        if(Math.abs(r)>=cutoff)return
+        const w=(1-(r/cutoff)**2)**2/data.length
+        const d=Array(dim).fill(0)
+        d[0]=1
+        let j=start
+        if(effective){d[j++]=g.x;d[j++]=g.y;d[j++]=g.z}
+        else d[j++]=g.dot(axis)
+        if(learn){d[j++]=(raw+offset)*g.dot(u);d[j]=(raw+offset)*g.dot(v)}
+        for(let k=0;k<dim;k++){
+          b[k]-=w*d[k]*r
+          for(let l=0;l<dim;l++)gram[k][l]+=w*d[k]*d[l]
+        }
+        hits.push({...row,r})
+      })
+      if(hits.length<Math.max(12,.65*data.length))throw Error(name+' の有効な床点が不足（'+hits.length+'/'+data.length+'）')
+    }
+    const step=floorStep(gram,b),d=step.delta
+    condition=step.condition
+    if(Math.max(...d.map(Math.abs))<1e-6)break
+    if(iter===29)throw Error('床校正が収束しません。固定支点で水平な床だけを走査してください')
+    height+=d[0]
+    for(const s of active){
+      let j=s.start
+      if(effective)s.mount.add(new V(d[j++],d[j++],d[j++]))
+      else s.offset+=d[j++]
+      if(learn)s.axis.addScaledVector(s.u,d[j]).addScaledVector(s.v,d[j+1]).normalize()
+    }
+  }
+  if(!(height>0))throw Error('床からの高さが正になりません')
+  const points=[]
+  let total=0
+  const result=sensors.map(s=>{
+    if(!s)return null
+    const {axis,mount,hits,name}=s,n=hits.length
+    const offset=effective?mount.dot(axis):s.offset
+    if(effective)mount.addScaledVector(axis,-offset)
+    const angles=[]
+    let sum=0
+    for(const {raw,g,attitude,r} of hits){
+      const cos=-g.dot(axis)
+      if(!(cos>0&&raw+offset>0))throw Error(name+' の測距軸または補正距離が不正です')
+      const angle=Math.acos(Math.min(1,cos))/rad
+      angles.push(angle)
+      sum+=r*r
+      points.push(mount.clone().addScaledVector(axis,raw+offset).applyQuaternion(attitude))
+    }
+    angles.sort((a,b)=>a-b)
+    const trim=Math.max(1,Math.floor(n*.05))
+    const span=angles[n-1-trim]-angles[trim],rms=Math.sqrt(sum/n)
+    if(span<12)throw Error(name+' の両端を除いた傾斜角幅が不足（'+span.toFixed(1)+'°）。12°以上必要です')
+    if(learn||effective){
+      // Column scaling alone can hide tiny variations along one tilt axis.
+      const mean=hits.reduce((p,h)=>p.add(h.g),new V()).divideScalar(n)
+      let xx=0,xy=0,yy=0
+      for(const {g} of hits){
+        const x=g.dot(s.u)-mean.dot(s.u),y=g.dot(s.v)-mean.dot(s.v)
+        xx+=x*x;xy+=x*y;yy+=y*y
+      }
+      const minor=Math.sqrt(Math.max(0,(xx+yy-Math.hypot(xx-yy,2*xy))/(2*n)))/rad
+      if(minor<2)throw Error(name+' の傾きが一方向に偏っています（短軸標準偏差 '+minor.toFixed(1)+'°）。前後左右に走査してください')
+    }
+    if(rms>Math.max(8,.04*height))throw Error(name+' の床残差が大きすぎます（RMS '+rms.toFixed(1)+' mm）')
+    total+=sum
+    return {axis,mount,offset,n,span,condition,rms}
+  })
+  const plane=fitPlane(points)
+  if(!plane)throw Error('床点が直線状または分散過大です。前後左右に走査してください')
+  if(plane.normal.z<0)plane.normal.negate()
+  return {height,rms:Math.sqrt(total/points.length),rotation:new Q().setFromUnitVectors(plane.normal,up),sensors:result}
+}

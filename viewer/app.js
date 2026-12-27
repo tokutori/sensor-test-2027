@@ -2,7 +2,7 @@ import * as T from './three.js'
 import {setupRiver,download} from './river.js'
 import {readRecords,rangeCheck,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
 import {sensitivity,robustPlane,worldPose,PoseTape} from './model.js'
-import {Pose,decode,project,fitPlane,perpendicular,up,rad,floorCalibration} from './model.js'
+import {Pose,decode,project,fitPlane,perpendicular,up,rad,solveFloor} from './model.js'
 
 const $=id=>document.getElementById(id)
 const num=id=>Number($(id).value)
@@ -66,7 +66,7 @@ const river=setupRiver(()=>dirty=true,i=>{
   return s.name+' '+s.total+' 件受信。距離・status・IMUとの時刻差（100 ms以内）を確認してください'
 })
 let records=[]
-const profileKey='usb-live.calibration.v1'
+let profileKey='usb-live.calibration.v1'
 let scanning=false,paused=false,profile,calibration,initialQ,scanHistory,liveSettings,observationStart,observationEnd
 const imuMount=new T.Vector3()
 const sessions=[]
@@ -80,7 +80,13 @@ function restoreSettings(m){
   $('positionMode').selectedIndex=m.position
   for(const id of ['acc','gyro','limit'])$(id).value=m[id]
 }
+function updateMounts(){
+  for(const s of sensors)for(const k of ['x','y','z'])$(k+s.id).disabled=$('effective').checked
+}
+$('effective').onchange=updateMounts
 function restoreDraft(){
+  $('effective').checked=profile.sensors.every(s=>s.effective)
+  updateMounts()
   $('axis').value=profile.axis
   for(const [j,k] of ['x','y','z'].entries())$('i'+k).value=profile.imu[j]
   for(const s of profile.sensors){
@@ -90,6 +96,7 @@ function restoreDraft(){
   }
 }
 function activate(c,label){
+  $('diagnostics').textContent=''
   profile=validateCalibration(c)
   calibration={rotation:new T.Quaternion().fromArray(profile.rotation),
     axes:profile.sensors.map(s=>new T.Vector3().fromArray(s.axis))}
@@ -102,7 +109,7 @@ function activate(c,label){
     bank[s.id]=cfg.offset
   }
   restoreDraft()
-  $('activeCal').textContent=label+'　水平補正 '+fmt(calibration.rotation.angleTo(new T.Quaternion())/rad)+'°'
+  $('activeCal').textContent=(demo()?'デモ専用・':'')+label+'　水平補正 '+fmt(calibration.rotation.angleTo(new T.Quaternion())/rad)+'°'
 }
 function stored(){
   const raw=localStorage.getItem(profileKey)
@@ -163,6 +170,7 @@ $('jsonFile').onchange=async()=>{
 }
 $('startFloor').onclick=()=>{
   reset()
+  $('diagnostics').textContent=''
   scanning=true
   rotateCapture()
 }
@@ -173,39 +181,46 @@ function draftNumber(id){
 }
 $('level').onclick=()=>{
   try{
+    $('diagnostics').textContent=''
     const candidate=validateCalibration(profile)
     candidate.imu=['ix','iy','iz'].map(draftNumber)
     candidate.axis=$('axis').value
     candidate.calibrated=true
+    const effective=$('effective').checked
+    const bounds=replay()?river.bounds():null
     const groups=sensors.map((s,i)=>{
-      const cfg=candidate.sensors[i]
       if(!$('use'+s.id).checked)return []
-      const delay=draftNumber('delay'+s.id)
-      const offset=draftNumber('offset'+s.id)
-      const points=river.window(i)?.map(p=>p.source)??s.samples
-      if(!points.length)return []
-      cfg.mount=['x','y','z'].map(k=>draftNumber(k+s.id))
-      cfg.delayMs=delay
-      cfg.offset=offset
-      return points.flatMap(p=>{
-        const m=delay===profile.sensors[i].delayMs?p:scanHistory.at(p.recorded-delay/1000,pose)
-        if(!m || p.raw+offset<=0)return []
-        const pivot=worldPose(m.attitude,m.position,null,new T.Vector3().fromArray(candidate.imu),translate()?initialQ:null)
-        return [{attitude:m.attitude,position:pivot.position,distance:p.raw+offset}]
-      })
+      const cfg=candidate.sensors[i]
+      cfg.delayMs=draftNumber('delay'+s.id)
+      cfg.effective=effective
+      if(!effective)cfg.mount=['x','y','z'].map(k=>draftNumber(k+s.id))
+      const rows=[]
+      for(const p of s.attempts){
+        if(!rangeCheck(s.id,p.status,p.raw,p.raw).valid)continue
+        const t=p.recorded-cfg.delayMs/1000
+        if(bounds && !(t>=bounds[0] && t<=bounds[1]))continue
+        const m=scanHistory.at(t,pose)
+        if(m)rows.push({attitude:m.attitude,raw:p.raw})
+      }
+      if(!rows.length)throw Error(s.name+' の同期済み測距が0点です。接続または校正対象を確認してください')
+      return rows
     })
-    const fit=floorCalibration(groups,axis(candidate.axis),$('learnAxes').checked,
-      candidate.sensors.map(c=>new T.Vector3().fromArray(c.mount)),$('robust').checked)
-    const errors=[]
-    for(const [i,s] of sensors.entries()){
-      if(!$('use'+s.id).checked)continue
-      if(!fit.axes?.[i])errors.push(s.name+' '+(fit.errors[i]??'床を走査してください'))
-      else candidate.sensors[i].axis=fit.axes[i].toArray()
-    }
-    if(errors.length || !fit.rotation)throw Error(errors.join(' / ')||'対象と走査範囲を確認してください')
+    const fit=solveFloor(groups,axis(candidate.axis),{effective,learn:$('learnAxes').checked,
+      mounts:candidate.sensors.map(c=>new T.Vector3().fromArray(c.mount))})
+    const details=[]
+    fit.sensors.forEach((r,i)=>{
+      if(!r)return
+      Object.assign(candidate.sensors[i],{axis:r.axis.toArray(),mount:r.mount.toArray(),offset:r.offset})
+      details.push(labels[i+1]+'　採用 '+r.n+'/'+groups[i].length+' 点　角度幅 '+fmt(r.span)+'°　RMS '+fmt(r.rms)+' mm　加算補正 '+fmt(r.offset)+' mm')
+    })
+    details.push('全体の条件数 '+fmt(fit.sensors.find(Boolean).condition))
+    $('diagnostics').textContent=details.join('\n')
+    if(fit.sensors.some(r=>r && Math.hypot(r.offset,effective?r.mount.length():0)>fit.height*.25)
+      && !confirm('推定した補正量が支点高の25%を超えています。支点高 '+fmt(fit.height)+' mm\n'+details.join('\n')+'\nこの値で保存しますか？'))throw Error('保存を取り消しました')
     candidate.rotation=fit.rotation.toArray()
     commitProfile(candidate)
-    $('levelState').textContent='校正完了　RMS '+fmt(fit.rms)+' mm'
+    $('diagnostics').textContent=details.join('\n')
+    $('levelState').textContent='校正完了　支点高 '+fmt(fit.height)+' mm　RMS '+fmt(fit.rms)+' mm'
   }catch(e){
     scanning=false
     $('levelState').textContent='校正値を維持　'+e.message
@@ -236,7 +251,7 @@ function clear(){
   river.reset()
   fit=null
   dirty=true
-  for(const s of sensors) Object.assign(s,{samples:[],attempts:[],pending:[],raw:[],current:null,reading:null,total:0,accepted:0})
+  for(const s of sensors) Object.assign(s,{samples:[],attempts:[],pending:[],current:null,reading:null,total:0,accepted:0})
 }
 function reset(){
   pose=new Pose()
@@ -250,24 +265,19 @@ for(const s of sensors){
   s.cloud=new T.Points(new T.BufferGeometry(),new T.PointsMaterial({color:s.color,size:4,sizeAttenuation:false}))
   s.beam=new T.Line(new T.BufferGeometry(),new T.LineBasicMaterial({color:s.color}))
   scene.add(s.cloud,s.beam)
-  $('cal').insertAdjacentHTML('beforeend','<label style="color:'+s.color+'">'+s.name.split('　')[0]+' 補正<input id="offset'+s.id+'" type="number" step="any" value="0"></label><button id="apply'+s.id+'">既知距離に合わせる</button>')
+  $('cal').insertAdjacentHTML('beforeend','<label style="color:'+s.color+'">'+s.name.split('　')[0]+' 加算補正 mm<input readonly id="offset'+s.id+'" type="number" step="any" value="0"></label>')
   $('ranges').insertAdjacentHTML('beforeend','<h2 style="color:'+s.color+'">'+s.name+'</h2><div id="read'+s.id+'"></div>')
-  const input=$('offset'+s.id)
   s.mount=new T.Vector3()
   s.delay=0
   $('cal').insertAdjacentHTML('beforeend','<label>測定遅延 ms<input id="delay'+s.id+'" type="number" min="0" max="500" step="any" value="0"></label><label class="mount">XYZ mm '+
     ['x','y','z'].map(k=>'<input aria-label="'+s.name+' '+k+'" id="'+k+s.id+'" type="number" value="0" step="any">').join('')+'</label>')
   $('cal').insertAdjacentHTML('beforeend','<label>'+s.name.split('　')[0]+' を校正<input id="use'+s.id+'" type="checkbox" checked></label>')
-  for(const k of ['offset','delay','x','y','z'])$(k+s.id).onchange=()=>{
+  for(const k of ['delay','x','y','z'])$(k+s.id).onchange=()=>{
     $('levelState').textContent='下書き・計測には未適用'
-  }
-  $('apply'+s.id).onclick=()=>{
-    if(!s.raw.length || !num('reference') || !$('reference').validity.valid)return
-    input.value=(num('reference')-s.raw.reduce((a,b)=>a+b)/s.raw.length).toFixed(2)
-    input.onchange()
   }
 }
 function selectBank(){
+  profileKey='usb-live.calibration.v1'+(demo()?'.demo':'')
   $('startFloor').hidden=replay()
   if(replay() && !liveSettings)liveSettings=settings()
   if(!replay() && liveSettings){restoreSettings(liveSettings);liveSettings=null}
@@ -335,10 +345,7 @@ function ingest({t,id,status,values}){
   const sample={raw,distance,status,received:performance.now(),usable,upper,t:t-s.delay,recorded:t}
   s.reading=sample
   s.attempts.push(sample)
-  if(usable){
-    s.raw.push(raw)
-    if(s.raw.length>20)s.raw.shift()
-  }else s.current=null
+  if(!usable)s.current=null
   while(s.pending.length && s.pending[0].t<sample.t-.1)s.pending.shift()
   if(sample.t<=pose.time)matchRange(s,sample)
   else s.pending.push(sample)
@@ -479,10 +486,14 @@ $('hold').onclick=()=>{
 }
 setInterval(()=>{
   if(!demo() || paused)return
-  const t=performance.now()/1000, x=hold?0:.48*Math.sin(t),y=hold?0:.55*Math.cos(.67*t)
+  const t=performance.now()/1000, x=hold?0:scanning ? .76*Math.sin(2.1*t):.48*Math.sin(t),y=hold?0:scanning ? .72*Math.cos(1.3*t):.55*Math.cos(.67*t)
   const q=new T.Quaternion().setFromEuler(new T.Euler(x,y,0,'YXZ'))
   const a=up.clone().applyQuaternion(q.invert())
   const w=new T.Vector3(.48*Math.cos(t),-.3685*Math.sin(.67*t)*Math.cos(x),.3685*Math.sin(.67*t)*Math.sin(x))
+  if(scanning){
+    const dy=-.936*Math.sin(1.3*t)
+    w.set(1.596*Math.cos(2.1*t),dy*Math.cos(x),-dy*Math.sin(x))
+  }
   if(hold)w.setScalar(0)
   ingest({id:num('imu'),status:0,t,values:[...a.clone().multiplyScalar(num('acc')).toArray(),...w.multiplyScalar(num('gyro')/rad).toArray()]})
   const cosine=-axis().dot(a)
@@ -557,7 +568,6 @@ function display(){
     const state=!reading?(s.total?'受信停止':'データ待ち'):!r?
       (reading.status===7?'読取失敗 / 7':reading.status<=1?'受信・範囲外':'無効 / '+reading.status):
       !p?'距離のみ・IMU待ち':replay()?'記録値':'受信中'
-    $('apply'+s.id).disabled=!r
     $('read'+s.id).hidden=!shown(s.id)
     $('read'+s.id).previousElementSibling.hidden=!shown(s.id)
     s.beam.visible=!!p && shown(s.id)
@@ -570,7 +580,7 @@ function display(){
       row('取付軸のずれ',mount?fmt(mount.angleTo(axis())/rad)+'°':'設定軸')+
       row('床の法線から',p?fmt(p.angle)+'°':'—')+
       row('床面から',p?fmt(Math.abs(90-p.angle))+'°':'—')+
-      row('絶対誤差 mm',fmt(r && num('reference')>0?Math.abs(r.distance-num('reference')):null))+
+      row('加算補正 mm',fmt(bank[s.id]))+
       row('床まで mm',p && !p.valid?'角度外':fmt(p?.height))+
       row('床候補 / 受信',s.accepted+' / '+s.total)
   }

@@ -27,13 +27,13 @@
 <label class="mount">IMU XYZ<input id="ix" type="number" value="0" step="any"><input id="iy" type="number" value="0" step="any"><input id="iz" type="number" value="0" step="any"></label>
 <label>基準軸<select id="axis"><option>-Z</option><option>+Z</option><option>+X</option><option>-X</option><option>+Y</option><option>-Y</option></select></label>
 <label>各測距軸も推定<input type="checkbox" id="learnAxes" checked></label>
-<label>既知の斜距離<input id="reference" type="number" min="1" value="1000"></label>
+<label>実効原点を推定<input id="effective" type="checkbox" checked></label>
 <div id="cal"></div>
-<p>静止させて既知距離に合わせます。補正量は直近の生値最大20件の平均から算出します。</p>
+<p>距離入力は不要です。各12点以上、傾斜角の幅12°以上が必要です。使わない測距器は校正対象から外してください。実効原点の推定時は軸方向の位置ずれも加算補正に含みます。オフの場合は実測した測距器 XYZ を入力してください。</p>
 <button id="startFloor">床の走査を開始</button>
 <button id="level">校正</button>
 <button id="discard">下書きを戻す</button>
-<p id="levelState"></p>
+<p id="levelState" role="status"></p><p id="diagnostics" style="white-space:pre-line"></p>
 <h2>03　床の抽出</h2>
 <label>許容傾斜 °<input type="number" id="limit" min="0" max="89" value="35"></label>
 <p>鉛直下向きが 0°。角度内の有効点を床候補として記録します。</p>
