@@ -124,10 +124,12 @@
       throw Error('S27ログまたは対応CSVを選択する。CSVには time_us, seq, status と測定値が必要。');
     }
     const log = logBuilder(false);
-    let simulated = false;
+    const version = col('viewer_version');
+    let simulated = false, viewerVersion;
     for (let i = 1; i < lines.length; i++) {
       if (!lines[i].trim()) continue;
       const f = fields(lines[i]);
+      if (version >= 0 && viewerVersion === undefined) viewerVersion = f[version]?.trim();
       const num = k => f[k]?.trim() ? Number(f[k]) : NaN;
       const us = num(t), seq = num(n), status = num(st);
       const key = mm >= 0 ? 'tsd20' : f[chan]?.trim();
@@ -154,6 +156,8 @@
     }
     const data = log.finish();
     data.isDemo = simulated;
+    if (viewerVersion && /^v[0-9]+(?:\.[0-9]+){1,3}$/.test(viewerVersion) && viewerVersion.length <= 32)
+      data.viewerVersion = viewerVersion;
     return data;
   }
 

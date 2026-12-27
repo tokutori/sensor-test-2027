@@ -1,5 +1,15 @@
 import './log.js'
 
+// Version of the running viewer, independent of firmware and file schemas.
+// Bump the final number for subsequent releases on the same date.
+export const viewerVersion='v2026.12.27.1'
+
+// Reports and all-channel captures identify the exporting viewer in their
+// first data row. Leave the column empty on subsequent rows of large logs.
+export function reportCsv(lines){
+  return lines.map((row,i)=>row+','+(i===0?'viewer_version':i===1?viewerVersion:'')).join('\r\n')
+}
+
 export function readRecords(buffer,name){
   const bytes=buffer instanceof Uint8Array?buffer:new Uint8Array(buffer)
   const header=new TextDecoder().decode(bytes.subarray(0,8))
@@ -41,6 +51,7 @@ export function readRecords(buffer,name){
     }
     rows.warnings=log.warnings
     rows.isDemo=log.isDemo
+    if(log.viewerVersion)rows.viewerVersion=log.viewerVersion
     if(!header.startsWith('S27')){
       const [head,first]=new TextDecoder().decode(bytes.subarray(0,16384)).split(/\r?\n/)
       if(head.endsWith(',settings_base64'))rows.settings=validateSettings(JSON.parse(atob(first.split(',').at(-1))))
@@ -215,7 +226,7 @@ export async function captureCsv(blob,settings){
       if(!row){lines[i]='';continue}
       if(line===0){
         if(!row.startsWith('time_us,seq,channel,'))throw Error('生データのCSV形式を確認してください')
-        lines[i]=row+(floor?',floor_stage,floor_target_mm,floor_pass':'')+',settings_base64\r\n'
+        lines[i]=row+(floor?',floor_stage,floor_target_mm,floor_pass':'')+',viewer_version,settings_base64\r\n'
       }else{
         let tag=''
         if(floor){
@@ -223,7 +234,7 @@ export async function captureCsv(blob,settings){
           const pass=time>floor.endUs || time<=floor.zeroUs?'':time<floor.splitUs || floor.holdsUs && time===floor.splitUs?1:2
           tag=','+floor.stage+','+floor.targetMm+','+pass
         }
-        lines[i]=row+tag+','+(line===1?encoded:'')+'\r\n'
+        lines[i]=row+tag+','+(line===1?viewerVersion+','+encoded:',')+'\r\n'
       }
       line++
     }

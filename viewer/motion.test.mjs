@@ -4,6 +4,7 @@ import {Pose,PoseTape,solveFloor,up,rad,worldPose,projectTarget} from './model.j
 import {verticalMotion,floorSamples,guideStep} from './sweep.js'
 import {estimate,evaluate,nadirDistance} from './waves.js'
 import {decisionCsv} from './floor.js'
+import {viewerVersion} from './records.js'
 import {LeastSquares} from './qr.js'
 
 const nominal=new V(0,0,-1)
@@ -56,9 +57,10 @@ assert.equal(lines.length,synced.length)
 for(const [i,line] of lines.entries()){
   const cols=line.split(','),t=i*5000
   const blocked=t>3000000 && t<3400000 || t>11000000 && t<11400000
-  assert.equal(cols.length,12)
+  assert.equal(cols.length,13)
+  assert.equal(cols[12],i===0?viewerVersion:'')
   assert.deepEqual(cols.slice(0,5),['1','TSD20',String(t+35000),String(t),''])
-  assert.deepEqual(cols.slice(9),[blocked?'0':'1',blocked?'near':'retained','1'])
+  assert.deepEqual(cols.slice(9,12),[blocked?'0':'1',blocked?'near':'retained','1'])
   assert.equal(Math.abs(Number(cols[6]))>Number(cols[7]),blocked)
 }
 assert.ok(calibrated.refitAt>0 && calibrated.iterations>calibrated.refitAt)

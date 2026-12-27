@@ -159,7 +159,7 @@ const results=files.map(file=>{
       throw Error('IMU と校正設定が共通する同一グループの記録を高さの昇順に指定してください')
     if(f)lastStage=f.stage
   }
-  return {file:basename(file),handheld:!!data.settings?.floor?.holdsUs || handheld,...compare(data,delays,legacy,handheld,joint)}
+  return {file:basename(file),viewerVersion:data.viewerVersion??null,handheld:!!data.settings?.floor?.holdsUs || handheld,...compare(data,delays,legacy,handheld,joint)}
 })
 if(joint){
   const runs=[]

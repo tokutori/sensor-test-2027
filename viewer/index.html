@@ -2,14 +2,14 @@
 <html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>S27 | 姿勢・測距</title>
 <link rel="stylesheet" href="style.css">
-<header><strong>S27　/　姿勢・測距</strong>
+<header><strong>S27　/　姿勢・測距 <span class="viewerVersion" title="使用中のビューアの版"></span></strong>
 <select id="source"><option>USB LIVE</option><option>DEMO</option><option>記録再解析</option></select>
 <button id="wizardOpen" class="primary">床面校正</button>
 <button id="open">記録を開く</button><input type="file" hidden id="file" accept=".s27,.csv">
-<span id="storage"></span>
+<span id="recordVersion" hidden></span><span id="storage"></span>
 <button id="hold" hidden>鉛直に固定</button><button id="pause">計測停止</button><span id="status">待機中</span><a id="capture">生データ CSV</a><select id="sessions" hidden aria-label="保存区間"></select></header>
 <dialog id="wizard" aria-labelledby="floorTitle">
-  <div class="wiz-head"><h1 id="floorTitle">床面校正</h1><span id="wizSource"></span><button id="wizClose" aria-label="校正画面を閉じる">閉じる</button></div>
+  <div class="wiz-head"><h1 id="floorTitle">床面校正 <span class="viewerVersion" title="使用中のビューアの版"></span></h1><span id="wizSource"></span><button id="wizClose" aria-label="校正画面を閉じる">閉じる</button></div>
   <div id="areaChoice">
     <label>保持方法<select id="support">
       <option value="hand">手持ち（静止補正）</option>

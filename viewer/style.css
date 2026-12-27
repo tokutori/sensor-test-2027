@@ -30,6 +30,8 @@ th,td:first-child{background:#123345;position:sticky;left:0}
 #composite{display:block;max-width:100%;max-height:42vh;margin:auto;cursor:crosshair}
 #clip{max-width:165px}
 #storage{color:#ffba3c}
+.viewerVersion,#recordVersion{font:12px/1.3 system-ui;color:#afc4d5;white-space:nowrap;font-variant-numeric:tabular-nums}
+.viewerVersion{margin-left:4px}
 nav,header{flex-wrap:wrap}
 section{overflow:auto}
 #view{min-height:240px}

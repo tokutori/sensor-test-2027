@@ -1,3 +1,5 @@
+import {reportCsv} from './records.js'
+
 const $=id=>document.getElementById(id)
 const val=id=>Number($(id).value)
 const fmt=n=>n.toFixed(2)
@@ -19,7 +21,7 @@ export function setupVideo(api){
   const comparisons=[]
   $('metrics').onclick=()=>{
     const header='sensor_start_s,sensor_end_s,video_start_s,video_end_s,sensor_hz,video_hz,abs_hz,sensor_m_s,video_m_s,abs_m_s,sensor_deg,video_deg,abs_deg,sensor_length_m,video_length_m,abs_length_m,sensor_amplitude_mm,video_amplitude_gray,sensor_r2,video_r2'
-    api.download(new Blob([[header,...comparisons].join('\r\n')],{type:'text/csv'}),'comparison.csv')
+    api.download(new Blob([reportCsv([header,...comparisons])],{type:'text/csv'}),'comparison.csv')
   }
   function reset(){
     comparisons.length=0

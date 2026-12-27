@@ -3,11 +3,12 @@ import {floorMessage,decisionCsv} from './floor.js'
 import {floorSamples,verticalMotion,guideStep,guideTarget,sweepPlan,handReading,checkRest,restRanges,handSweep,gyroZero,displacement} from './sweep.js'
 import * as T from './three.js'
 import {setupRiver,download} from './river.js'
-import {readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
+import {viewerVersion,reportCsv,readRecords,captureCsv,rangeCheck,rangeBand,performanceRows,validateSettings,validateCalibration,defaultCalibration} from './records.js'
 import {sensitivity,robustPlane,worldPose,PoseTape,frameCloud,viewBasis,gridStep} from './model.js'
 import {Pose,decode,project,projectTarget,fitPlane,perpendicular,up,rad,solveFloor} from './model.js'
 
 const $=id=>document.getElementById(id)
+for(const label of document.querySelectorAll('.viewerVersion'))label.textContent=viewerVersion
 const num=id=>Number($(id).value)
 const fmt=x=>Number.isFinite(x)?x.toFixed(1):'—'
 const row=(name,x)=>'<div class="row">'+name+'<output>'+x+'</output></div>'
@@ -490,6 +491,8 @@ for(const s of sensors){
 }
 function selectBank(){
   $('levelState').textContent=''
+  $('recordVersion').hidden=!replay()
+  $('recordVersion').textContent=records.viewerVersion?'記録時 '+records.viewerVersion:'記録時の版は不明'
   $('startFloor').hidden=replay()
   $('wizardOpen').hidden=$('coachOpen').hidden=replay()
   if(replay())$('manual').open=true
@@ -974,11 +977,7 @@ $('save').onclick=()=>{
   const lines=['time_us,sensor,raw_mm,corrected_mm,tilt_deg,height_mm,x_mm,y_mm,z_mm']
   for(const s of sensors)for(const p of s.attempts)if(p.valid)
     lines.push([Math.round(p.t*1e6),s.name.split('　')[0],p.raw,p.distance,p.angle,p.height,...p.point.toArray()].join(','))
-  const a=document.createElement('a')
-  a.href=URL.createObjectURL(new Blob([lines.join('\r\n')],{type:'text/csv'}))
-  a.download=(demo()?'demo':mock?'mock':'usb')+'-floor.csv'
-  a.click()
-  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+  csv((demo()?'demo':mock?'mock':'usb')+'-floor',lines)
 }
 setInterval(display,100)
 display()
@@ -1029,7 +1028,7 @@ renderer.setAnimationLoop(()=>{
 const metrics=['基準 mm','傾斜 °','平均 °/s','観測 s','読取','有効','有効 Hz','成功 %','上限 %','欠測 ms','誤差件数','偏り mm','MAE','RMSE','P95']
 const fields=['reference','angle','speed','seconds','n','good','hz','success','upper','gap','count','bias','mae','rmse','p95']
 let comparisons=[],reportRows=[],trialId=0,attemptSnapshot=[]
-const csv=(name,lines)=>download(new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv'}),name+'.csv')
+const csv=(name,lines)=>download(new Blob(['\ufeff',reportCsv(lines)],{type:'text/csv'}),name+'.csv')
 function formatMetric(x){
   if(x==null || typeof x==='number' && !Number.isFinite(x))return '—'
   return typeof x==='number' && !Number.isInteger(x)?x.toFixed(2):String(x)

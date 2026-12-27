@@ -1,4 +1,5 @@
 import {nadirDistance} from './waves.js'
+import {reportCsv} from './records.js'
 import {setupVideo} from './video.js'
 const $=id=>document.getElementById(id)
 const val=id=>Number($(id).value)
@@ -176,7 +177,7 @@ export function setupRiver(refresh,diagnose,isCurrent){
   $('points').onclick=()=>{
     const lines=['time_us,sensor,x_m,y_m,z_mm,raw_mm,corrected_mm,tilt_deg,floor_candidate,vertical_mm,horizontal_mm']
     tracks.forEach((track,i)=>{for(const p of track)lines.push([Math.round(p.t*1e6),i?'mb1240':'tsd20',p.x,p.y,p.z,p.raw,p.distance,p.angle,+p.valid,p.valid?p.source.height:undefined,p.valid?p.source.horizontal:undefined].join(','))})
-    download(new Blob([lines.join('\r\n')],{type:'text/csv'}),'points.csv')
+    download(new Blob([reportCsv(lines)],{type:'text/csv'}),'points.csv')
   }
   setInterval(update,1200)
   const video=setupVideo({visible,seek,options,describe,download,

@@ -1,5 +1,6 @@
 import {Vector3 as V} from './three.js'
 import {LeastSquares} from './qr.js'
+import {reportCsv} from './records.js'
 
 const up=new V(0,0,1),rad=Math.PI/180
 const median=xs=>xs.sort((a,b)=>a-b)[Math.floor(xs.length/2)]
@@ -453,7 +454,7 @@ export function decisionCsv(fit,saved){
       }
     }
   }
-  return lines.join('\r\n')+'\r\n'
+  return reportCsv(lines)+'\r\n'
 }
 
 const messages={
