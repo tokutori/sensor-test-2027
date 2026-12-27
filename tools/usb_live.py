@@ -220,7 +220,10 @@ def make_app(bridge, port):
 
     app = web.Application(middlewares=[local_only])
     app.cleanup_ctx.append(bridge.lifetime)
-    for name in ("", "index.html", "style.css", "app.js", "log.js", "live.js", "klee.woff2", "OFL.txt"):
+    for name in (
+        "", "index.html", "style.css", "app.js", "log.js", "live.js", "klee.woff2", "OFL.txt",
+        "model.js", "records.js", "river.js", "video.js", "waves.js", "three.js", "three-license.txt",
+    ):
         app.router.add_get("/" + name, asset)
     app.router.add_get("/usb", bridge.websocket)
     app.router.add_get("/capture/{key}.csv", bridge.download)

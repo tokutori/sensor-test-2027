@@ -1,91 +1,73 @@
 <!doctype html>
-<html lang="ja">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#000000">
-<link rel="icon" href="data:,">
-<title>Sensor 2027 波形ビューア</title>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S27 | 姿勢・測距</title>
 <link rel="stylesheet" href="style.css">
-<body>
-<header>
-  <h1>Sensor 2027 <span>波形ビューア</span></h1>
-  <input id="file" type="file" hidden>
-  <button id="open">ログを開く</button><button id="demo">デモ</button>
-  <button id="live" aria-pressed="false">USB ライブ</button>
-  <button id="hold" hidden>一時停止</button>
-  <button id="saveLive" hidden>全データCSV保存</button>
-  <span id="link" hidden></span>
-  <strong id="source"></strong>
-  <button id="settings">表示設定</button><button id="help">使い方</button><button id="full">全画面</button>
-</header>
-<div id="error" role="alert" hidden></div>
-<section id="welcome">
-  <div>
-    <svg viewBox="0 0 160 64" aria-hidden="true"><path d="M0 32h160M80 0v64" stroke="#404040"/><path d="M2 32h30l10-14 16 35 16-48 16 54 16-38 14 11h38" stroke="#58cdfd" stroke-width="4" stroke-dasharray="1 6" stroke-linecap="round" fill="none"/></svg>
-    <h2>SDログ・CSVをここにドロップ</h2>
-    <p>ファイルはこの端末で処理する。インターネット接続は不要。</p>
-    <button id="pick">ファイルを選択</button> <button id="try">模擬データで試す</button>
-    <p id="liveHint">USB で計測するときは <code>uv run tools/usb_live.py</code> を起動し、<a href="http://127.0.0.1:8768/#live">ライブ画面</a>を開く。</p>
-  </div>
+<header><strong>S27　/　姿勢・測距</strong>
+<select id="source"><option>USB LIVE</option><option>DEMO</option><option>記録再解析</option></select>
+<button id="open">記録を開く</button><input type="file" hidden id="file" accept=".s27,.csv">
+<span id="storage"></span>
+<button id="hold" hidden>鉛直に固定</button><span id="status">待機中</span><a id="capture">生データ CSV</a></header>
+<main>
+<aside>
+<h2>01　姿勢推定</h2>
+<label>IMU<select id="imu"><option value="5">MPU-6050</option><option value="6">ICM-45688-P</option></select></label>
+<label>推定<select id="mode"><option>3軸 重力</option><option>6軸 相対位置</option></select></label>
+<label>LSB / g<input id="acc" type="number" min="1" value="16384"></label>
+<label>LSB / (°/s)<input id="gyro" type="number" min="0.01" step="any" value="131"></label>
+<label>測距軸<select id="axis"><option>-Z</option><option>+Z</option><option>+X</option><option>-X</option><option>+Y</option><option>-Y</option></select></label>
+<button id="reset">原点・姿勢をリセット</button>
+<p id="note"></p>
+<h2>水平な床で角度校正</h2>
+<p>高さを固定し、床だけを前後・左右にゆっくり走査します。記録では時間窓を選んでください。</p>
+<label>各測距軸も推定<input type="checkbox" id="learnAxes" checked></label>
+<button id="startFloor">床の走査を開始</button>
+<button id="level">この床を水平に合わせる</button>
+<button id="unlevel">角度校正を解除</button>
+<p id="levelState">未校正</p>
+<h2>02　距離校正　/　mm</h2>
+<label>既知の斜距離<input id="reference" type="number" min="1" value="1000"></label>
+<div id="cal"></div>
+<p>静止させて既知距離に合わせます。補正量は直近の生値最大20件の平均から算出します。</p>
+<h2>03　床の抽出</h2>
+<label>許容傾斜 °<input type="number" id="limit" min="0" max="89" value="35"></label>
+<p>鉛直下向きが 0°。角度内の有効点を床候補として記録します。</p>
+<button id="save">床候補 CSV ↓</button>
+</aside>
+<section>
+<nav><b>3D VIEW</b><button id="river">水面解析</button><button id="camera">映像比較</button><button id="home">視点を戻す</button><button id="clear">点群を消去</button><label><input type="checkbox" id="floorOnly">床候補のみ</label></nav>
+<div id="analysis" hidden>
+<nav><label>対象<select id="probe"><option>レーザー</option><option>超音波</option></select></label>
+<label>窓 s<input id="window" type="number" min="3" max="120" value="16"></label>
+<label>上限 Hz<input id="hz" type="number" min=".1" max="30" value="3"></label>
+<label>最短波長 m<input id="lambda" type="number" min=".01" value=".5"></label>
+<button id="points">XYZT CSV ↓</button><button id="again" hidden>設定で再計算</button></nav>
+<canvas id="history" width="900" height="64" title="高さ Z の履歴（mm）。クリックで時刻を選択"></canvas>
+<nav><label><input id="follow" type="checkbox" checked>最新</label><input id="cursor" type="range" step=".001" min="0" max="1" value="0"><output id="stamp"></output></nav>
+<div class="report"><canvas id="spectrum" width="300" height="90"></canvas><div id="wave"></div></div>
+<small id="quality"></small>
+</div>
+<div id="movie" hidden>
+<nav><button id="webcam">カメラ開始</button><button id="record">原動画を録画</button><input type="file" accept="video/*" id="clip"><button id="play">再生 / 停止</button><button id="exportMovie">合成録画</button></nav>
+<nav><label>動画0秒のセンサー時刻 s<input id="sync" type="number" step=".001" value="0"></label><button id="align">現在位置で同期</button><button id="corners">4点を指定</button></nav>
+<nav>矩形 m <label>X始<input id="x0" value="-.5" type="number" step=".1"></label><label>Y始<input id="y0" value="-.5" type="number" step=".1"></label><label>幅<input id="dx" value="1" type="number" step=".1"></label><label>奥行<input id="dy" value="1" type="number" step=".1"></label></nav>
+<div id="hint">固定カメラで同一水面の既知の4点を指定してください。</div>
+<video id="video" muted playsinline hidden></video><canvas id="composite"></canvas>
+<input id="seek" type="range" min="0" max="1" step=".01" value="0">
+<div id="compare"></div><button id="metrics">比較結果 CSV ↓</button>
+</div>
+<div id="view"><div id="overlay"></div><small>ドラッグ 回転　/　ホイール 拡縮　/　格子 250 mm</small></div>
+<div id="summary"></div>
 </section>
-<main hidden>
-  <aside>
-    <div class="line"><h2>信号</h2><button id="all">全選択</button><button id="solo">先頭のみ</button></div>
-    <div id="channels"></div>
-    <section id="distance">
-      <div class="line"><b>TSD20</b><small>表示区間</small><button id="judge" aria-pressed="false">除外候補</button></div>
-      <div class="stat">全読取 <output id="rate"></output></div>
-      <div class="stat">20 m除外 <output id="below"></output></div>
-      <div class="stat">有効率 <output id="valid"></output></div>
-    </section>
-    <section class="export" id="export">
-      <div class="line"><select id="range" aria-label="CSV出力区間"><option value="complete">全信号・全期間</option><option value="window">選択・表示区間</option><option value="all">選択・全期間</option></select><button id="save">CSV保存</button></div>
-      <small>初期設定は全信号・全期間</small>
-    </section>
-  </aside>
-  <section id="scope">
-    <div class="line controls">
-      <button id="back" aria-label="前の区間">◀</button>
-      <button id="next" aria-label="次の区間">▶</button>
-      <button id="zoomOut" aria-label="時間軸を縮小">−</button>
-      <button id="zoomIn" aria-label="時間軸を拡大">＋</button>
-      <button data-width=".5">0.5 秒</button><button data-width="2">2 秒</button><button data-width="10">10 秒</button><button data-width="30">30 秒</button><button data-width="0">全期間</button>
-      <output id="interval"></output>
-    </div>
-    <div class="line scroll"><label for="pan">表示位置</label><input type="range" id="pan" min="0" max="10000" value="0"><output id="cursor"></output></div>
-    <div id="rows"></div>
-    <footer class="line"><span id="info"></span><span id="utc"></span><span>ドラッグで移動 ／ ホイールで拡大・縮小</span></footer>
-  </section>
+<aside>
+<h2>姿勢　/　°</h2><div id="orient"></div>
+<h2>相対位置　/　mm</h2><div id="pos"></div>
+<div id="ranges"></div>
+<h2>直交最小二乗平面　/　mm</h2><div id="plane"></div>
+<label>各点から面への垂線<input type="checkbox" id="normals" checked></label>
+<label>垂線の表示間隔<select id="stride"><option value="1">全点</option><option value="5">5点ごと</option><option value="20">20点ごと</option></select></label>
+<p><span style="color:#90ed96">■ センサー側</span>　<span style="color:#ff81bd">■ 面の奥側</span></p>
+<button id="focusPlane">推定面を中心に拡大</button>
+<p>表示点から平面を推定します。垂線の長さは実寸です。間引きは表示だけに適用されます。</p>
+</aside>
 </main>
-<template id="tile">
-  <figure>
-    <div class="line heading">
-      <b></b><output></output>
-      <select aria-label="縦軸"><option value="auto">自動</option><option value="full" selected>全範囲</option><option value="fixed">固定</option></select>
-      <button>最大化</button>
-    </div>
-    <div class="bounds" hidden>縦軸 <input type="number" aria-label="下限" step="any"> ～ <input type="number" aria-label="上限" step="any"></div>
-    <div class="plot"><canvas></canvas><i hidden></i></div>
-    <div class="candidates" hidden><small>除外候補</small><canvas></canvas></div>
-  </figure>
-</template>
-<dialog id="preferences">
-  <form method="dialog" class="line"><h2>表示設定</h2><button>閉じる</button></form>
-  <label>UI倍率 <output id="sizeText"></output><input type="range" id="size" min="75" max="150" step="5" value="100"></label>
-  <label>点の直径 <output id="dotText"></output><input type="range" id="dot" min=".5" max="8" step=".5" value="2"></label>
-  <button id="reset">初期値に戻す</button>
-</dialog>
-<dialog id="guide">
-  <form method="dialog" class="line"><h2>波形の見方</h2><button>閉じる</button></form>
-  <p>USBの「全データCSV保存」はライブ開始からの全受信データを出力する。画面の30秒を超えた期間、非表示の信号、一時停止中の点も含む。PCの受信日時とESP32の取得時刻は別の列に入る。再読み込みや次の計測を始める前に保存する。</p>
-  <p>横軸は起動からの秒数。波形をクリックすると共通カーソルが移動し、各信号で最も近いサンプルの値を表示する。Escで最大化を解除できる。</p>
-  <p>縦軸の全範囲は数値を持つすべての点を含む。自動は上下2%を除いて軸を調整する。軸外の点は上下端、読取失敗は赤い帯で示す。</p>
-  <p>TSD20の全読取は20,000 mmや範囲外コード50,000を含む。20 m除外は20,000だけを除く。Hzは表示区間の読取数を区間の秒数で割った平均。有効率は全読取のうち正常応答で50～19,999 mmの割合。</p>
-  <p>「除外候補」で上限・無効値と基準から500 mmを超えた急変を下段に表示する。実際の移動も候補になり得る。元データとCSV出力にはすべての点が残る。</p>
-  <a href="OFL.txt">Klee One ライセンス</a>
-</dialog>
-<script src="log.js"></script>
-<script src="live.js"></script>
-<script src="app.js"></script>
-</body>
-</html>
+<script type="module" src="app.js"></script></html>

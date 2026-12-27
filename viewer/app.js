@@ -1,480 +1,391 @@
-'use strict';
-(() => {
-const $=id=>document.getElementById(id);
-const main=document.querySelector('main');
-const palette=['#49ccff','#ffad3b','#97e77d','#ef94fe','#68e3c7','#c2adff','#f28584'];
-const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
-const seconds=us=>(us/1e6).toFixed(3)+' s';
-const fmt=v=>v==null?'—':String(Number(v.toPrecision(7)));
-let channels=[], log=null, fileName='', focus=null, judge=false, request=0;
-let start=0,stop=1,from=0,span=1,cursor=0,left=60,frame=0;
-const total=()=>stop-start;
-const selected=()=>channels.filter(c=>c.check.checked);
-const shown=()=>focus?[focus]:selected();
-const redraw=()=>{if(!frame)frame=requestAnimationFrame(draw)};
+import * as T from './three.js'
+import {setupRiver} from './river.js'
+import {readRecords} from './records.js'
+import {Pose,decode,project,fitPlane,perpendicular,up,rad,floorCalibration} from './model.js'
 
-function lower(a,time) {
-  let i=0,j=a.length;
-  while(i<j){const m=(i+j)>>>1;if(a[m].us<time)i=m+1;else j=m}
-  return i;
+const $=id=>document.getElementById(id)
+const num=id=>Number($(id).value)
+const fmt=x=>Number.isFinite(x)?x.toFixed(1):'—'
+const row=(name,x)=>'<div class="row">'+name+'<output>'+x+'</output></div>'
+const sensors=[
+  {id:1,name:'TSD20　レーザー',color:'#52baff'},
+  {id:2,name:'MB1240　超音波',color:'#ffba3c'}
+]
+const scene=new T.Scene(), camera=new T.PerspectiveCamera(48,1,1,100000)
+const renderer=new T.WebGLRenderer({antialias:true})
+const view=$('view')
+view.append(renderer.domElement)
+camera.up.copy(up)
+let az,el,radius,focus=false
+$('home').onclick=()=>{az=-1.05;el=.48;radius=2900;focus=false}
+$('home').click()
+view.onpointerdown=e=>view.setPointerCapture(e.pointerId)
+view.onpointermove=e=>{
+  if(view.hasPointerCapture(e.pointerId)){
+    az-=e.movementX*.008
+    el=T.MathUtils.clamp(el+e.movementY*.008,-1.52,1.52)
+  }
 }
-function bounds(c,whole=false){
-  return whole?[0,c.samples.length]:[lower(c.samples,from),lower(c.samples,from+span)];
+view.onwheel=e=>{e.preventDefault();radius=T.MathUtils.clamp(radius*Math.exp(e.deltaY*.001),20,30000)}
+new ResizeObserver(()=>{
+  if(!view.clientHeight || !view.clientWidth)return
+  renderer.setSize(view.clientWidth,view.clientHeight)
+  camera.aspect=view.clientWidth/view.clientHeight
+  camera.updateProjectionMatrix()
+}).observe(view)
+const grid=new T.GridHelper(6000,24,0x477b95,0x292929)
+// GridHelper starts in XZ. Put its geometry in the same local XY plane as the surface.
+grid.geometry.rotateX(Math.PI/2)
+const body=new T.Group()
+body.add(new T.Mesh(new T.BoxGeometry(150,95,38),new T.MeshNormalMaterial()),new T.AxesHelper(240))
+const down=new T.ArrowHelper(up.clone().negate(),new T.Vector3(),400,0x90ed96,45,22)
+const surface=new T.Mesh(new T.PlaneGeometry(2000,2000),
+  new T.MeshBasicMaterial({color:0x52baff,transparent:true,opacity:.12,side:T.DoubleSide,depthWrite:false}))
+const lines=new T.LineSegments(new T.BufferGeometry(),new T.LineBasicMaterial({vertexColors:true}))
+const nearColor=new T.Color('#90ed96'),farColor=new T.Color('#ff81bd')
+scene.add(grid,body,down,surface,lines)
+for(const id of ['normals','stride'])$(id).onchange=()=>dirty=true
+$('focusPlane').onclick=()=>{
+  if(!fit)return
+  focus=true
+  radius=Math.max(30,fit.extent*2.6)
+  el=.22
 }
-function candidates(a){
-  const marks=new Uint8Array(a.length);
-  let ref,prev;
-  a.forEach(({value:v,status,seq},i)=>{
-    if(i&&((seq-a[i-1].seq)>>>0)!==1)ref=undefined;
-    if(v==null||status!==0||v<50||v>=20000){
-      marks[i]=v==null?0:1;ref=prev=undefined;
-    }else{
-      const jump=ref!==undefined&&Math.abs(v-ref)>500;
-      if(jump)marks[i]=2;
-      if(!jump||Math.abs(v-prev)<100)ref=v;
-      prev=v;
-    }
-  });
-  return marks;
+let pose,socket,lastTime,bank,fit,lastImu,mock,dirty
+const demo=()=>$('source').selectedIndex===1
+const replay=()=>$('source').selectedIndex===2
+const river=setupRiver(()=>dirty=true,i=>{
+  if(replay() && !records.length)return '「記録を開く」で生データを選択してください'
+  const s=sensors[i],other=sensors[1-i]
+  if(!s.total)return s.name+' の受信なし。'+(other.total?'対象を '+other.name+' に変更してください':replay()?'「設定で再計算」を押してください':'USB接続・送信状態を確認してください')
+  if(pose.time===undefined)return $('imu').selectedOptions[0].text+' の有効な姿勢なし。IMU の選択を確認してください'
+  return s.name+' '+s.total+' 件受信。距離・status・IMUとの時刻差（100 ms以内）を確認してください'
+})
+let records=[]
+let calibration,scanning=false
+const aligned=(attitude,position)=>({
+  q:calibration?attitude.clone().premultiply(calibration.rotation):attitude,
+  position:calibration?position.clone().applyQuaternion(calibration.rotation):position
+})
+const beamFor=s=>calibration?.axes[s.id-1]??axis()
+function forgetCalibration(){
+  calibration=null
+  scanning=false
+  $('levelState').textContent='未校正'
 }
-function add(c,index){
-  const a=c.samples;
-  c.color=palette[index%palette.length];
-  c.step=a.length>1?(a[a.length-1].us-a[0].us)/(a.length-1):1;
-  if(c.id==='tsd20')c.marks=candidates(a);
-  const label=document.createElement('label');
-  label.className='channel';
-  label.innerHTML='<input type="checkbox"><span></span><output></output>';
-  label.title=c.name+' ('+c.unit+')';
-  label.style.setProperty('--ink',c.color);
-  label.querySelector('span').textContent=c.name;
-  c.check=label.querySelector('input');
-  c.reading=label.querySelector('output');
-  c.check.checked=liveSession ? !liveSolo || index===0 : index<3||!!c.marks;
-  c.check.onchange=()=>{if(!selected().length)c.check.checked=true;layout()};
-  $('channels').append(label);
-  c.row=$('tile').content.firstElementChild.cloneNode(true);
-  c.row.style.setProperty('--ink',c.color);
-  c.row.querySelector('b').textContent=label.title;
-  c.output=c.row.querySelector('output');
-  c.mode=c.row.querySelector('select');
-  if(c.marks)c.mode.value=log.isDemo?'auto':'full';
-  c.limits=c.row.querySelector('.bounds');
-  c.inputs=[...c.limits.querySelectorAll('input')];
-  c.mode.onchange=()=>{
-    c.limits.hidden=c.mode.value!=='fixed';
-    if(!c.limits.hidden&&!c.inputs[0].value){
-      c.inputs[0].value=fmt(c.lo??0);c.inputs[1].value=fmt(c.hi??1);
-    }
-    redraw();
-  };
-  for(const input of c.inputs)input.oninput=redraw;
-  c.max=c.row.querySelector('button');
-  c.max.onclick=()=>{focus=focus?null:c;layout()};
-  c.canvas=c.row.querySelector('.plot canvas');
-  c.extra=c.row.querySelector('.candidates');
-  c.line=c.row.querySelector('i');
-  interact(c.canvas);
-  $('rows').append(c.row);
+$('startFloor').onclick=()=>{
+  forgetCalibration()
+  reset()
+  scanning=true
+  $('levelState').textContent='走査中'
 }
-function show(data,name){
-  const list=data.channels.filter(c=>c.samples.length);
-  if(!list.length)throw Error('表示できる信号がない。');
-  log=data;channels=list;fileName=name;
-  focus=null;judge=false;
-  $('judge').setAttribute('aria-pressed','false');
-  $('channels').replaceChildren();$('rows').replaceChildren();
-  channels.forEach(add);
-  start=Math.min(...channels.map(c=>c.samples[0].us));
-  stop=Math.max(...channels.map(c=>c.samples[c.samples.length-1].us+Math.max(1,Math.round(c.step))));
-  $('welcome').hidden=true;main.hidden=false;
-  $('source').textContent=(data.isDemo?'【模擬データ】 ':'')+name;
-  $('source').title=name;
-  $('source').classList.toggle('mock',!!data.isDemo);
-  $('distance').hidden=!channels.some(c=>c.marks);
-  $('info').textContent=channels.length+' 信号　'+channels.reduce((n,c)=>n+c.samples.length,0).toLocaleString()+' 点';
-  warning((data.warnings||[]).join('　'));
-  cursor=start;
-  windowAt(start,total());
-  layout();
+$('unlevel').onclick=()=>{
+  forgetCalibration()
+  if(replay())recalculate()
+  else reset()
 }
-function warning(msg){$('error').textContent=msg;$('error').hidden=!msg}
-async function load(file){
-  if(liveSession)stopLive();
-  const token=++request;
+$('level').onclick=()=>{
+  const groups=sensors.map(s=>{
+    const window=river.window(s.id-1)
+    return window?window.map(p=>p.source):s.samples
+  })
+  const fit=floorCalibration(groups,axis(),$('learnAxes').checked)
+  scanning=false
+  const detail=sensors.map((s,i)=>s.name.split('　')[0]+' '+(fit.errors[i]??'OK')).join(' / ')
+  if(!fit.rotation){
+    $('levelState').textContent='校正見送り・設定維持　'+(fit.invalid?'床の向きと測距軸を確認':detail)
+    return
+  }
+  calibration=fit
+  $('levelState').textContent='水平補正 '+fmt(fit.rotation.angleTo(new T.Quaternion())/rad)+'°　RMS '+fmt(fit.rms)+' mm　'+detail
+  if(replay())recalculate()
+  else {
+    river.reproject((sample,i)=>projectSample(sample,sensors[i]))
+    for(const s of sensors)s.accepted=river.validCount(s.id-1)
+    dirty=true
+  }
+}
+function projectSample(sample,s){
+  const frame=aligned(sample.attitude,sample.position)
+  Object.assign(sample,project(frame,beamFor(s),sample.distance,num('limit')),{origin:frame.position})
+}
+const inertial=()=>$('mode').selectedIndex===1
+function axis(){
+  const [sign,key]=$('axis').value
+  const v=new T.Vector3()
+  v[key.toLowerCase()]=sign==='+'?1:-1
+  return v
+}
+function clear(){
+  river.reset()
+  fit=null
+  dirty=true
+  for(const s of sensors) Object.assign(s,{samples:[],raw:[],current:null,reading:null,total:0,accepted:0})
+}
+function reset(){
+  pose=new Pose()
+  lastTime=lastImu=undefined
+  clear()
+  $('note').textContent=inertial()?'静止して開始。位置・方位は時間とともにずれます。':'位置は原点固定。重力だけでは方位は決まりません。'
+}
+for(const s of sensors){
+  s.cloud=new T.Points(new T.BufferGeometry(),new T.PointsMaterial({color:s.color,size:4,sizeAttenuation:false}))
+  s.beam=new T.Line(new T.BufferGeometry(),new T.LineBasicMaterial({color:s.color}))
+  scene.add(s.cloud,s.beam)
+  $('cal').insertAdjacentHTML('beforeend','<label style="color:'+s.color+'">'+s.name.split('　')[0]+' 補正<input id="offset'+s.id+'" type="number" step="any" value="0"></label><button id="apply'+s.id+'">既知距離に合わせる</button>')
+  $('ranges').insertAdjacentHTML('beforeend','<h2 style="color:'+s.color+'">'+s.name+'</h2><div id="read'+s.id+'"></div>')
+  const input=$('offset'+s.id)
+  input.onchange=()=>{
+    bank[s.id]=Number(input.value)
+    forgetCalibration()
+    if(replay())recalculate()
+    else clear()
+  }
+  $('apply'+s.id).onclick=()=>{
+    if(!s.raw.length || !num('reference') || !$('reference').validity.valid)return
+    input.value=(num('reference')-s.raw.reduce((a,b)=>a+b)/s.raw.length).toFixed(2)
+    input.onchange()
+  }
+}
+const offsets={}
+function selectBank(){
+  forgetCalibration()
+  $('startFloor').hidden=replay()
+  bank=offsets[replay()?'file':demo()?'demo':mock?'mock':'usb']??={1:0,2:0}
+  for(const s of sensors) $('offset'+s.id).value=bank[s.id]
+  reset()
+}
+$('reset').onclick=()=>replay()?recalculate():reset()
+$('clear').onclick=clear
+$('floorOnly').onchange=()=>dirty=true
+for(const id of ['imu','mode','acc','gyro','axis','limit']) $(id).onchange=()=>{
+  if(id!=='limit')forgetCalibration()
+  if(!$(id).validity.valid || $(id).value==='') $(id).value=$(id).defaultValue
+  if(replay())recalculate()
+  else reset()
+}
+
+function ingest({t,id,status,values}){
+  if(id!==num('imu') && id!==1 && id!==2)return
+  if(t<lastTime-.5){forgetCalibration();reset()}
+  lastTime=Math.max(lastTime??t,t)
+  const ok=[0,1,6].includes(status)
+  if(id===num('imu')){
+    if(!ok)return
+    const a=new T.Vector3().fromArray(values).divideScalar(num('acc'))
+    const w=new T.Vector3().fromArray(values,3).multiplyScalar(rad/num('gyro'))
+    pose.update(t,a,w,inertial())
+    if(pose.time===t) lastImu=performance.now()
+    return
+  }
+  const s=sensors[id-1], raw=values[0], distance=raw+bank[id]
+  s.total++
+  s.current=null
+  s.reading={raw,distance,status,received:performance.now(),valid:status===0 && raw>0 && distance>0}
+  if(!s.reading.valid)return
+  s.raw.push(raw)
+  if(s.raw.length>20)s.raw.shift()
+  if(!(Math.abs(t-pose.time)<=.1))return
+  const sample={raw,distance,t,attitude:pose.q.clone(),position:pose.position.clone(),received:s.reading.received}
+  projectSample(sample,s)
+  if(sample.valid)s.accepted++
+  river.add(id-1,sample)
+  s.current=sample
+  s.samples.push(sample)
+  if(s.samples.length>1500)s.samples.shift()
+  dirty=true
+}
+
+function connect(){
+  $('hold').hidden=!demo()
+  $('status').onclick=null
+  if(socket){socket.onclose=socket.onmessage=null;socket.close();socket=null}
+  mock=false
+  selectBank()
+  $('storage').textContent=''
+  $('again').hidden=!replay()
+  $('capture').hidden=demo()||replay()
+  if(replay()){
+    $('follow').checked=true
+    if($('analysis').hidden)$('river').click()
+    $('again').click()
+    return
+  }
+  if(demo()){$('status').textContent='デモ • 基準面 1000 mm';return}
+  const key=crypto.randomUUID()
+  $('capture').href='/capture/'+key+'.csv'
+  const endpoint=new URL('/usb',location.href)
+  endpoint.protocol=location.protocol==='https:'?'wss:':'ws:'
+  endpoint.searchParams.set('session',key)
+  socket=new WebSocket(endpoint)
+  socket.binaryType='arraybuffer'
+  socket.onmessage=({data})=>{
+    if(data==='capture-error'){$('storage').textContent='生データ保存失敗';return}
+    if(typeof data==='string'){$('status').textContent=data;return}
+    const flag=!!(new Uint8Array(data)[4]&1)
+    if(flag!==mock){mock=flag;selectBank()}
+    decode(data).forEach(ingest)
+  }
+  socket.onclose=()=>{$('status').textContent='切断 • 再接続';$('status').onclick=connect}
+  $('status').onclick=null
+}
+$('source').onchange=connect
+$('open').onclick=()=>$('file').click()
+$('file').onchange=async()=>{
+  const file=$('file').files[0]
+  if(!file)return
   try{
-    const bytes=file?await file.arrayBuffer():null;
-    if(token!==request)return;
-    const data=file?SensorLog.parse(bytes,file.name):SensorLog.demo();
-    if(!file)data.isDemo=true;
-    captureId=null;
-    $('saveLive').hidden=true;
-    $('export').hidden=false;
-    $('range').value='complete';
-    show(data,file?file.name:'デモ');
-  }catch(e){if(token===request)warning('読込失敗　'+e.message)}
+    records=readRecords(await file.arrayBuffer(),file.name)
+    $('source').selectedIndex=2
+    connect()
+  }catch(e){$('status').textContent=e.message}
+  $('file').value=''
 }
-$('open').onclick=$('pick').onclick=()=>$('file').click();
-$('file').onchange=e=>{if(e.target.files.length)load(e.target.files[0]);e.target.value=''};
-$('demo').onclick=$('try').onclick=()=>load();
-window.ondragover=e=>{e.preventDefault();document.body.classList.add('drag')};
-window.ondragleave=e=>{if(!e.relatedTarget)document.body.classList.remove('drag')};
-window.ondrop=e=>{
-  e.preventDefault();document.body.classList.remove('drag');
-  if(e.dataTransfer.files.length)load(e.dataTransfer.files[0]);
-};
-function layout(){
-  main.classList.toggle('max',!!focus);
-  const list=shown(),area=$('rows'),n=list.length;
-  const cols=n<3?1:Math.min(n,Math.max(1,Math.min(Math.ceil(Math.sqrt(n)),Math.floor(area.clientWidth/(n>9?225:290)))));
-  area.style.setProperty('--cols',cols);
-  for(const c of channels){
-    c.row.hidden=!list.includes(c);
-    c.row.style.gridColumn=n===3&&cols===2&&c===list[0]?'1 / -1':'';
-    c.extra.hidden=!judge||!c.marks;
-    const small=!focus&&(area.clientWidth/cols<380||area.clientHeight/Math.ceil(n/cols)<119);
-    c.row.classList.toggle('small',small);
-    c.max.textContent=focus?'戻す':small?'⤢':'最大化';
-    c.max.title=focus?'分割表示に戻す':'最大化';
-  }
-  redraw();
+function recalculate(){
+  reset()
+  for(const row of records)ingest(row)
+  $('status').textContent=!records.length?'記録を開いてください':
+    !sensors.some(s=>s.samples.length)?'測距のみ・IMUとの対応なし':records.length+' 件を再計算'
+  river.update()
 }
-$('all').onclick=()=>{liveSolo=false;for(const c of channels)c.check.checked=true;layout()};
-$('solo').onclick=()=>{liveSolo=true;channels.forEach((c,i)=>c.check.checked=!i);layout()};
-$('judge').onclick=()=>{judge=!judge;$('judge').setAttribute('aria-pressed',judge);layout()};
-new ResizeObserver(layout).observe($('rows'));
-function windowAt(pos,width){
-  span=clamp(width,Math.min(total(),10000),total());
-  from=clamp(pos,start,stop-span);
-  cursor=clamp(cursor,from,from+span-1);
-  $('pan').disabled=total()===span;
-  $('pan').value=(from-start)/Math.max(1,total()-span)*10000;
-  $('interval').textContent=seconds(from)+' 〜 '+seconds(from+span);
-  $('back').disabled=from<=start;
-  $('next').disabled=from+span>=stop;
-  for(const b of document.querySelectorAll('[data-width]'))b.setAttribute('aria-pressed',span===(Number(b.dataset.width)*1e6||total()));
-  redraw();
-}
-function zoom(width,anchor=cursor){
-  if(liveSession&&!hold){
-    liveWidth=clamp(width,10000,30000000);
-    dirty=true;updateLive();return;
-  }
-  const w=clamp(width,Math.min(total(),10000),total());
-  windowAt(anchor-(anchor-from)*w/span,w);
-}
-$('pan').oninput=e=>{pauseLive();windowAt(start+(total()-span)*e.target.value/10000,span)};
-$('back').onclick=()=>{pauseLive();windowAt(from-span,span)};
-$('next').onclick=()=>{pauseLive();windowAt(from+span,span)};
-$('zoomIn').onclick=()=>zoom(span/2);
-$('zoomOut').onclick=()=>zoom(span*2);
-for(const b of document.querySelectorAll('[data-width]'))b.onclick=()=>zoom(Number(b.dataset.width)*1e6||(liveSession&&!hold?30000000:total()));
-function interact(canvas){
-  let drag;
-  const fraction=e=>clamp((e.clientX-canvas.getBoundingClientRect().left-left)/(canvas.clientWidth-left-10),0,1);
-  canvas.onpointerdown=e=>{
-    pauseLive();
-    canvas.setPointerCapture(e.pointerId);
-    drag={x:e.clientX,from};cursor=from+fraction(e)*(span-1);readings();
-  };
-  canvas.onpointermove=e=>{
-    if(drag)windowAt(drag.from+(drag.x-e.clientX)*span/(canvas.clientWidth-left-10),span);
-  };
-  canvas.onlostpointercapture=()=>{drag=null};
-  canvas.onwheel=e=>{
-    e.preventDefault();
-    zoom(span*(e.deltaY>0?1.4:1/1.4),from+fraction(e)*span);
-  };
-}
-function readings(){
-  $('cursor').textContent='カーソル '+(cursor/1e6).toFixed(6)+' s';
-  const utcUs=log.utcOffsetUs==null?null:log.utcOffsetUs+Math.round(cursor);
-  $('utc').textContent=utcUs==null?'':new Date(Math.floor(utcUs/1000)).toISOString()
-    .replace('Z',String(((utcUs%1000)+1000)%1000).padStart(3,'0')+'Z');
-  for(const c of channels){
-    const a=c.samples,i=lower(a,cursor);
-    if(!a.length){c.output.textContent='—';c.reading.textContent='— '+c.unit;continue}
-    const s=i===0?a[0]:i===a.length||cursor-a[i-1].us<a[i].us-cursor?a[i-1]:a[i];
-    const value=s.us>=from&&s.us<from+span&&Math.abs(s.us-cursor)<=c.step*1.5?fmt(s.value):'—';
-    c.output.textContent=value;
-    c.reading.textContent=value+' '+c.unit;
-    c.line.hidden=false;
-    c.line.style.left=left+(cursor-from)/span*(c.canvas.clientWidth-left-10)+'px';
-  }
-}
+$('again').onclick=recalculate
+if(['#demo','#waves'].includes(location.hash))$('source').selectedIndex=1
+connect()
+if(location.hash==='#waves')$('river').click()
 
-function stats(c,i,j){
-  let count=0,below=0,valid=0;
-  for(;i<j;i++){
-    const s=c.samples[i];
-    if(s.value==null)continue;
-    count++;
-    if(s.value!==20000)below++;
-    if(!c.marks[i]||c.marks[i]===2)valid++;
-  }
-  $('rate').textContent=(count*1e6/span).toFixed(1)+' Hz';
-  $('below').textContent=(below*1e6/span).toFixed(1)+' Hz';
-  $('valid').textContent=count?(100*valid/count).toFixed(1)+'%':'—';
+// Smooth two-axis sweep over a level plane, with known range biases.
+let hold=false
+$('hold').onclick=()=>{
+  hold=!hold
+  $('hold').textContent=hold?'走査を再開':'鉛直に固定'
+  reset()
 }
-function axes(c,i,j){
-  const [min,max]=c.inputs;
-  if(c.mode.value==='fixed'){
-    const ok=Number.isFinite(min.valueAsNumber)&&Number.isFinite(max.valueAsNumber)&&min.valueAsNumber<max.valueAsNumber;
-    min.setCustomValidity(ok?'':'下限と上限を確認');
-    if(ok){c.lo=min.valueAsNumber;c.hi=max.valueAsNumber}
-    if(Number.isFinite(c.lo))return;
+setInterval(()=>{
+  if(!demo())return
+  const t=performance.now()/1000, x=hold?0:.48*Math.sin(t),y=hold?0:.55*Math.cos(.67*t)
+  const q=new T.Quaternion().setFromEuler(new T.Euler(x,y,0,'YXZ'))
+  const a=up.clone().applyQuaternion(q.invert())
+  const w=new T.Vector3(.48*Math.cos(t),-.3685*Math.sin(.67*t)*Math.cos(x),.3685*Math.sin(.67*t)*Math.sin(x))
+  if(hold)w.setScalar(0)
+  ingest({id:num('imu'),status:0,t,values:[...a.clone().multiplyScalar(num('acc')).toArray(),...w.multiplyScalar(num('gyro')/rad).toArray()]})
+  const cosine=-axis().dot(a)
+  const dir=axis().applyQuaternion(q.clone().invert())
+  let d=1000/cosine
+  if(!hold && !scanning && !$('analysis').hidden && cosine>.1){
+    for(let i=0;i<5;i++)d=(1000-25*Math.cos(2*Math.PI*((dir.x+.5*dir.y)*d/1000-.8*t)))/cosine
   }
-  const auto=c.mode.value==='auto',values=[];
-  let lo=Infinity,hi=-Infinity;
-  for(;i<j;i++){
-    const v=c.samples[i].value;
-    if(v==null)continue;
-    lo=Math.min(lo,v);hi=Math.max(hi,v);
-    if(auto&&c.marks?.[i]!==1)values.push(v);
+  for(const s of sensors) ingest({id:s.id,status:cosine>.1?0:2,t,values:[d+(s.id===1?12:-24)]})
+},25)
+
+function rebuild(){
+  const all=[]
+  for(const s of sensors){
+    const history=river.window(s.id-1)
+    const points=(history??s.samples).filter(p=>p.valid || !$('floorOnly').checked)
+      .map(p=>history?new T.Vector3(p.x*1000,p.y*1000,p.z):p.point)
+    s.cloud.geometry.dispose()
+    s.cloud.geometry=new T.BufferGeometry().setFromPoints(points)
+    all.push(...points)
   }
-  if(values.length){
-    values.sort((a,b)=>a-b);
-    const trim=Math.floor(values.length*.02);
-    lo=values[trim];hi=values[values.length-1-trim];
+  fit=fitPlane(all)
+  surface.visible=!!fit
+  $('focusPlane').disabled=!fit
+  lines.visible=!!fit && $('normals').checked
+  if(fit){
+    if(aligned(pose.q,pose.position).position.clone().sub(fit.center).dot(fit.normal)<0)fit.normal.negate()
+    const positions=[],colors=[],stride=num('stride')
+    fit.extent=fit.maxResidual=0
+    for(const [i,point] of all.entries()){
+      const {distance,foot}=perpendicular(point,fit)
+      fit.extent=Math.max(fit.extent,foot.distanceTo(fit.center))
+      fit.maxResidual=Math.max(fit.maxResidual,Math.abs(distance))
+      if(!lines.visible || i%stride)continue
+      const color=distance>=0?nearColor:farColor
+      point.toArray(positions,positions.length)
+      foot.toArray(positions,positions.length)
+      color.toArray(colors,colors.length)
+      color.toArray(colors,colors.length)
+    }
+    lines.geometry.dispose()
+    lines.geometry=new T.BufferGeometry()
+    lines.geometry.setAttribute('position',new T.Float32BufferAttribute(positions,3))
+    lines.geometry.setAttribute('color',new T.Float32BufferAttribute(colors,3))
+    surface.scale.setScalar(fit.extent*1.1/1000)
+    surface.position.copy(fit.center)
+    surface.quaternion.setFromUnitVectors(up,fit.normal)
   }
-  if(!isFinite(lo)){lo=0;hi=1}
-  const pad=(hi-lo)*.07||Math.abs(hi)*.01||1;
-  c.lo=lo-pad;c.hi=hi+pad;
+  const levels=sensors.flatMap(s=>(river.window(s.id-1)??s.samples).filter(p=>p.valid).map(p=>p.point?.z??p.z)).sort((a,b)=>a-b)
+  if(fit){
+    grid.position.copy(surface.position)
+    grid.quaternion.copy(surface.quaternion)
+  }else{
+    grid.position.set(0,0,levels.length?levels[Math.floor(levels.length/2)]:-1000)
+    grid.quaternion.identity()
+  }
+  const reference=fit?'推定面中心 Z '+fmt(grid.position.z)+' mm':
+    levels.length?'床候補の中央 Z '+fmt(grid.position.z)+' mm':'仮の格子'
+  $('summary').textContent='表示 '+all.length+' 点　 /　 床候補 '+levels.length+' 点　 /　 '+reference
+  dirty=false
 }
-function plot(c,canvas,begin,end,extra){
-  const w=canvas.clientWidth,h=canvas.clientHeight,dpr=Math.min(devicePixelRatio||1,2);
-  const width=w-left-10,top=extra?6:10,height=h-top-(extra?6:24);
-  canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr);
-  if(width<5||height<2)return;
-  const g=canvas.getContext('2d');
-  g.scale(dpr,dpr);
-  g.textAlign='right';g.font=Math.min(15,Math.max(10,left/6))+'px monospace';
-  let lo=c.lo,hi=c.hi;
-  if(extra){
-    lo=0;hi=50000;
-    for(let i=begin;i<end;i++)if(c.marks[i]){
-      const v=c.samples[i].value;
-      lo=Math.min(lo,v);hi=Math.max(hi,v);
+function display(){
+  if(dirty)rebuild()
+  const active=pose.time!==undefined && (replay() || performance.now()-lastImu<500)
+  if(scanning)$('levelState').textContent='床を走査中　レーザー '+sensors[0].total+' / MB '+sensors[1].total+' 件受信'
+  const frame=aligned(pose.q,pose.position)
+  const tilt=active?project(frame,axis(),1,num('limit')).angle:null
+  const angles=new T.Euler().setFromQuaternion(frame.q,'ZYX')
+  $('orient').innerHTML=row('Roll',fmt(angles.x/rad))+row('Pitch',fmt(angles.y/rad))+row('Yaw',inertial()?fmt(angles.z/rad):'—')+row('鉛直からの傾斜',fmt(tilt))
+  if(!active)$('orient').textContent='IMU データ待ち'
+  $('pos').innerHTML=['x','y','z'].map(k=>row(k.toUpperCase(),fmt(active?frame.position[k]:null))).join('')
+  $('overlay').textContent=(replay()?'記録 / 最終姿勢':demo()?'DEMO':mock?'MOCK':'USB')+'   /   '+(active||replay()?fmt(tilt)+'°':'IMU 待機中')+'\nX 赤　Y 緑　Z 青　↓ 鉛直'
+  for(const s of sensors){
+    const reading=s.reading && (replay() || performance.now()-s.reading.received<1200)?s.reading:null
+    const r=reading?.valid?reading:null
+    const p=active && r?s.current:null
+    const state=!reading?(s.total?'受信停止':'データ待ち'):!r?
+      (reading.status===7?'読取失敗 / 7':reading.status===1?'受信・範囲外':'無効 / '+reading.status):
+      !p?'距離のみ・IMU待ち':replay()?'記録値':'受信中'
+    $('apply'+s.id).disabled=!r
+    s.beam.visible=!!p
+    if(p){
+      s.beam.geometry.setFromPoints([p.origin,p.point])
+      s.beam.geometry.computeBoundingSphere()
     }
+    const mount=calibration?.axes[s.id-1]
+    $('read'+s.id).innerHTML=row('状態',state)+row('生値 → 補正 mm',fmt(reading?.status===1?reading.raw:r?.raw)+' → '+fmt(r?.distance))+
+      row('取付軸のずれ',mount?fmt(mount.angleTo(axis())/rad)+'°':'設定軸')+
+      row('床の法線から',p?fmt(p.angle)+'°':'—')+
+      row('床面から',p?fmt(Math.abs(90-p.angle))+'°':'—')+
+      row('絶対誤差 mm',fmt(r && num('reference')>0?Math.abs(r.distance-num('reference')):null))+
+      row('床まで mm',p && !p.valid?'角度外':fmt(p?.height))+
+      row('床候補 / 受信',s.accepted+' / '+s.total)
   }
-  const y=v=>top+height*clamp((hi-v)/(hi-lo),0,1);
-  const ticks=Math.max(1,Math.min(6,Math.floor(width/105)));
-  for(let i=0;i<=ticks;i++){
-    const x=left+width*i/ticks;
-    g.fillStyle='#2e2e2e';g.fillRect(x,top,1,height);
-    if(!extra){
-      g.fillStyle='#ccc';
-      g.fillText(seconds(from+span*i/ticks),x+8,h-5,Math.min(left+6,width/ticks-4));
-    }
-  }
-  if(!extra){
-    const n=Math.max(1,Math.min(4,Math.floor(height/44)));
-    for(let i=0;i<=n;i++){
-      const v=lo+(hi-lo)*i/n;
-      g.fillStyle='#292929';g.fillRect(left,y(v),width,1);
-      g.fillStyle='#ccc';g.fillText(fmt(v),left-6,y(v)+4,left-8);
-    }
-  }
-  const radius=Number($('dot').value)/2;
-  for(let i=begin;i<end;i++){
-    const s=c.samples[i],mark=c.marks?.[i];
-    if(extra&&!mark)continue;
-    const x=left+width*(s.us-from)/span;
-    if(s.value==null){
-      g.fillStyle='#611921';g.fillRect(x,top,Math.max(1,Math.min(left+width-x,c.step*width/span)),height);
-    }else{
-      g.fillStyle=extra?'#ffba43':mark===1?'#aaa':c.color;
-      g.beginPath();g.arc(x,y(s.value),radius,0,2*Math.PI);g.fill();
-    }
-  }
-}
-function draw(){
-  frame=0;
-  if(!log)return;
-  left=Math.min(92,Math.round(parseFloat(getComputedStyle(document.documentElement).fontSize)*4.5));
-  for(const c of channels){
-    if(!c.marks&&c.row.hidden)continue;
-    const [i,j]=bounds(c);
-    if(c.marks)stats(c,i,j);
-    if(c.row.hidden)continue;
-    axes(c,i,j);
-    plot(c,c.canvas,i,j,false);
-    if(!c.extra.hidden)plot(c,c.extra.querySelector('canvas'),i,j,true);
-  }
-  readings();
-}
-function csv(v){
-  let s=String(v??'');
-  if(typeof v==='string'&&/^\s*[=+\-@]/.test(s))s="'"+s;
-  return /[",\r\n]/.test(s)?'"'+s.replaceAll('"','""')+'"':s;
+  $('plane').innerHTML=row('面までの垂直距離',fmt(fit?Math.abs(frame.position.clone().sub(fit.center).dot(fit.normal)):null))+row('残差 RMS',fmt(fit?.rms))
+    +row('最大絶対残差',fmt(fit?.maxResidual))
+    +(fit?row('垂線',lines.visible?lines.geometry.attributes.position.count/2+' 本':'非表示'):'<p>同じ面を縦横に走査してください。</p>')
 }
 $('save').onclick=()=>{
-  const chunks=['\ufefftime_us,seq,channel,value,unit,status,raw,name,source,utc_us,pc_received_at,pc_received_unix_us,time_source,packet_seq,sd_recording\r\n'];
-  let text='';
-  const whole=$('range').value!=='window';
-  if($('range').value==='complete')for(const s of log.sync){
-    if(!s.inferred)text+=[s.us,s.seq,'sync',s.utcUs,'µs',0,s.utcUs??0,'SYNC',s.source??(log.isDemo?'MOCK':'実測'),s.utcUs,
-      s.received,s.unix,s.clock??1,s.packet,s.sd].map(csv).join(',')+'\r\n';
-  }
-  for(const c of $('range').value==='complete'?channels:selected()){
-    const [begin,end]=bounds(c,whole);
-    for(let i=begin;i<end;i++){
-      const s=c.samples[i];
-      text+=[s.us,s.seq,c.id,s.value,c.unit,s.status,s.raw,c.name,s.source??(log.isDemo?'MOCK':'実測'),
-        log.utcOffsetUs==null?'':log.utcOffsetUs+s.us,s.received,s.unix,s.clock,s.packet,s.sd].map(csv).join(',')+'\r\n';
-      if(text.length>262144){chunks.push(text);text=''}
-    }
-  }
-  chunks.push(text);
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob(chunks,{type:'text/csv;charset=utf-8'}));
-  a.download=(log.isDemo?'MOCK-':'')+fileName.replace(/\.[^.]+$/,'')+(whole?'-all':'-view')+'.csv';
-  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);
-};
-$('full').onclick=async()=>{
-  try{
-    if(document.fullscreenElement)await document.exitFullscreen();
-    else await document.documentElement.requestFullscreen();
-  }catch{warning('全画面を開始できない。ブラウザの全画面機能を利用する。')}
-};
-document.onfullscreenchange=()=>{$('full').textContent=document.fullscreenElement?'全画面解除':'全画面'};
-document.onkeydown=e=>{
-  if(e.key==='Escape'&&focus&&!document.querySelector('dialog[open]')){focus=null;layout()}
-};
-$('help').onclick=()=>$('guide').showModal();
-$('settings').onclick=()=>$('preferences').showModal();
-let socket=null, linkTimer=0, paintTimer=0, liveSession=null, rendered=null, hold=false, captureId=null;
-$('saveLive').onclick=()=>{
-  if(!captureId)return;
-  const a=document.createElement('a');
-  a.href='/capture/'+captureId+'.csv';
-  a.download='';
-  a.click();
-};
-let liveWidth=2000000, dirty=false, liveSolo=false;
-function link(text,waiting=false){
-  $('link').hidden=false;
-  $('link').classList.toggle('wait',waiting);
-  $('link').textContent=text;
+  const lines=['time_us,sensor,raw_mm,corrected_mm,tilt_deg,height_mm,x_mm,y_mm,z_mm']
+  for(const s of sensors)for(const p of s.samples)if(p.valid)
+    lines.push([Math.round(p.t*1e6),s.name.split('　')[0],p.raw,p.distance,p.angle,p.height,...p.point.toArray()].join(','))
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([lines.join('\r\n')],{type:'text/csv'}))
+  a.download=(demo()?'demo':mock?'mock':'usb')+'-floor.csv'
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
-function pauseLive(value=true){
-  if(!liveSession || hold===value)return;
-  hold=value;
-  $('hold').textContent=hold?'最新に戻る':'一時停止';
-  $('hold').setAttribute('aria-pressed',hold);
-  // The USB receiver continues to fill the rolling window while inspecting a snapshot.
-  if(hold)for(const c of channels)c.samples=c.samples.slice();
-  else {dirty=true;updateLive()}
-}
-function stopLive(){
-  clearTimeout(linkTimer);clearInterval(paintTimer);
-  const old=socket;socket=null;old?.close();
-  liveSession=rendered=null;
-  hold=false;
-  $('live').textContent='USB ライブ';
-  $('live').setAttribute('aria-pressed','false');
-  $('hold').hidden=$('link').hidden=true;
-  if(location.hash==='#live')window.history.replaceState(null,'',location.pathname+location.search);
-}
-function connectLive(){
-  const ws=socket=new WebSocket('ws://'+location.host+'/usb?session='+captureId);
-  ws.binaryType='arraybuffer';
-  ws.onmessage=e=>{
-    if(socket!==ws)return;
-    if(typeof e.data==='string'){
-      if(e.data==='capture-error'){
-        $('saveLive').disabled=true;
-        warning('PCの一時保存に失敗。空き容量を確認する。全件のCSVは保存できない。');
-        return;
-      }
-      if(dirty)updateLive();
-      link(e.data,true);
-      return;
-    }
-    try {
-      liveSession.feed(new Uint8Array(e.data));
-      dirty=true;
-    } catch(err){link(err.message,true)}
-  };
-  ws.onclose=()=>{
-    if(socket!==ws)return;
-    link('USB サーバーに再接続中',true);
-    linkTimer=setTimeout(connectLive,1200);
-  };
-}
-function startLive(){
-  if(!['localhost','127.0.0.1'].includes(location.hostname)||location.port==='8767'){
-    window.open('http://127.0.0.1:8768/#live','_blank','noopener');
-    return;
-  }
-  ++request;
-  captureId=crypto.randomUUID();
-  $('export').hidden=true;
-  $('saveLive').hidden=true;
-  $('saveLive').disabled=false;
-  liveSession=new S27Live.Session();
-  rendered=null;hold=false;dirty=false;liveSolo=false;liveWidth=2000000;
-  $('live').textContent='USB 切断';
-  $('live').setAttribute('aria-pressed','true');
-  $('hold').textContent='一時停止';
-  $('hold').setAttribute('aria-pressed','false');
-  $('hold').hidden=true;
-  $('welcome').hidden=false;main.hidden=true;
-  $('source').textContent='';
-  warning('');
-  link('USB 接続中',true);
-  connectLive();
-  paintTimer=setInterval(updateLive,33);
-}
-function updateLive(){
-  if(!liveSession || !dirty || !liveSession.channels.size)return;
-  const h=liveSession;
-  dirty=false;
-  link((h.isDemo?'模擬':'実測')+'・USB ／ SD '+(h.sd?'記録中':'なし')+
-    ' ／ USB 欠落 '+h.missing+(h.clockWarning?' ／ 同期ずれ':''),h.missing>0||h.clockWarning);
-  if(hold)return;
-  const list=[...h.channels.values()];
-  if(rendered!==h.channels){
-    rendered=h.channels;
-    show({channels:list.map(c=>({...c})),isDemo:h.isDemo,utcOffsetUs:h.utcOffsetUs},'USB');
-    $('hold').hidden=false;
-    $('saveLive').hidden=false;
-  }
-  log.utcOffsetUs=h.utcOffsetUs;
-  let changed=false,points=0;
-  for(let i=0;i<list.length;i++){
-    const src=list[i];
-    if(i>=channels.length){
-      channels.push({...src});
-      add(channels[i],i);
-      changed=true;
-    }
-    const c=channels[i],a=c.samples=src.samples;
-    points+=a.length;
-    if(a.length>1)c.step=Math.max(1,(a.at(-1).us-a[0].us)/(a.length-1));
-    if(c.marks)c.marks=candidates(a);
-  }
-  if(changed){
-    $('distance').hidden=!channels.some(c=>c.marks);
-    layout();
-  }
-  start=Math.max(h.first,h.latest-30000000);
-  stop=h.latest+1;
-  cursor=h.latest;
-  const width=Math.min(liveWidth,total());
-  windowAt(stop-width,width);
-  $('info').textContent=channels.length+' 信号　'+points.toLocaleString()+' 点 ／ 直近30秒';
-}
-$('live').onclick=()=>liveSession?stopLive():startLive();
-$('hold').onclick=()=>pauseLive(!hold);
-function scale(){
-  document.documentElement.style.fontSize=$('size').value+'%';
-  $('sizeText').textContent=$('size').value+'%';
-  $('dotText').textContent=$('dot').value+' px';
-  layout();
-}
-$('size').oninput=$('dot').oninput=scale;
-$('reset').onclick=()=>{$('size').value=100;$('dot').value=2;scale()};
-scale();
-if(location.hash==='#live')startLive();
-})();
+setInterval(display,100)
+display()
+renderer.setAnimationLoop(()=>{
+  const frame=aligned(pose.q,pose.position)
+  body.position.copy(frame.position)
+  body.quaternion.copy(frame.q)
+  down.position.copy(body.position)
+  const target=body.position.clone()
+  if(focus && fit)target.copy(fit.center)
+  else target.z-=Math.min(450,radius*.16)
+  camera.position.setFromSphericalCoords(radius,Math.PI/2-el,az)
+  camera.position.set(camera.position.x,camera.position.z,camera.position.y).add(target)
+  camera.lookAt(target)
+  renderer.render(scene,camera)
+})
